@@ -62,6 +62,13 @@ public final class GuestMemory {
         _ = data.copyBytes(to: destination)
     }
 
+    public func zeroBytes(atIPA ipa: UInt64, count: Int) throws(HypervisorError) {
+        let offset = try checkedOffset(ipa: ipa, count: count)
+        guard count != 0 else { return }
+        // SAFETY: checkedOffset bounds the entire destination range within buffer.
+        memset(buffer.advanced(by: offset), 0, count)
+    }
+
     public func readBytes(atIPA ipa: UInt64, count: Int) throws(HypervisorError) -> Data {
         let offset = try checkedOffset(ipa: ipa, count: count)
         guard count != 0 else { return Data() }
