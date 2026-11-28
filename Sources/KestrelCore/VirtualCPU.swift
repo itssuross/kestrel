@@ -1,3 +1,5 @@
+import Darwin
+import Foundation
 import Hypervisor
 
 public enum VMExitStatus: Equatable, Sendable {
@@ -6,41 +8,113 @@ public enum VMExitStatus: Equatable, Sendable {
     case canceled
 }
 
-public final class VirtualCPU {
+public protocol PSCIHandler: AnyObject, Sendable {
+    func psciCPUOn(targetMPIDR: UInt64, entryPoint: UInt64, contextID: UInt64) -> Int64
+    func psciSystemOff()
+    func psciSystemReset()
+}
+
+public final class VirtualCPU: @unchecked Sendable {
+    public let cpuIndex: Int
+    private let lock = NSLock()
+    private var activeHandle: hv_vcpu_t?
+    private var needsVTimerUnmask = false
+
+    public init(cpuIndex: Int = 0) {
+        self.cpuIndex = cpuIndex
+    }
+
+    public func kick() {
+        lock.withLock {
+            guard var handle = activeHandle else { return }
+            _ = hv_vcpus_exit(&handle, 1)
+        }
+    }
+
+    func endVirtualTimerInterrupt() {
+        lock.withLock { needsVTimerUnmask = true }
+    }
+
+    public func executeOnCurrentThread(
+        entryPC: UInt64, stackPointer: UInt64, x0: UInt64, mmio: MMIODispatcher,
+        gic: GICv2, psciHandler: any PSCIHandler, shouldStop: () -> Bool
+    ) throws(HypervisorError) -> VMExitStatus {
+        var handle: hv_vcpu_t = 0
+        var exitPtr: UnsafeMutablePointer<hv_vcpu_exit_t>?
+        try hvCheck(hv_vcpu_create(&handle, &exitPtr, nil), context: "hv_vcpu_create")
+        defer {
+            lock.withLock { activeHandle = nil }
+            _ = hv_vcpu_destroy(handle)
+        }
+        guard let exitPtr else { throw .missingVCPUExitState }
+        lock.withLock {
+            needsVTimerUnmask = false
+            activeHandle = handle
+        }
+        let state = Execution(vcpu: handle)
+        try state.configureBootState(entryPC: entryPC, stackPointer: stackPointer, x0: x0, cpuIndex: cpuIndex)
+        GICv2.currentCPUIndex = cpuIndex
+        while !shouldStop() {
+            let unmask = lock.withLock {
+                defer { needsVTimerUnmask = false }
+                return needsVTimerUnmask
+            }
+            if unmask {
+                try hvCheck(hv_vcpu_set_vtimer_mask(handle, false), context: "hv_vcpu_set_vtimer_mask")
+            }
+            try hvCheck(hv_vcpu_set_pending_interrupt(handle, HV_INTERRUPT_TYPE_IRQ, gic.hasPendingIRQ(onCPU: cpuIndex)),
+                        context: "hv_vcpu_set_pending_interrupt")
+            try hvCheck(hv_vcpu_run(handle), context: "hv_vcpu_run")
+            // SAFETY: The owning thread reads the framework's exit record before the next run or destruction.
+            let exit = exitPtr.pointee
+            switch exit.reason {
+            case HV_EXIT_REASON_CANCELED: continue
+            case HV_EXIT_REASON_VTIMER_ACTIVATED: gic.setPending(intID: 27, onCPU: cpuIndex)
+            case HV_EXIT_REASON_EXCEPTION:
+                let ec = (exit.exception.syndrome >> 26) & 0x3f
+                switch ec {
+                case 0x24:
+                    let abort = try DataAbortSyndrome(esr: exit.exception.syndrome)
+                    try state.handleMMIO(abort, ipa: exit.exception.physical_address, mmio: mmio)
+                    try state.advancePC()
+                case 0x01:
+                    try state.advancePC()
+                    if !gic.hasPendingIRQ(onCPU: cpuIndex) { usleep(100) }
+                case 0x16:
+                    if let status = try state.handleHVC(syndrome: exit.exception.syndrome, handler: psciHandler) {
+                        return status
+                    }
+                default: throw .unsupportedExceptionClass(ec)
+                }
+            default: throw .unsupportedExitReason(exit.reason.rawValue)
+            }
+        }
+        return .canceled
+    }
+}
+
+private struct Execution {
     private enum PSCIFunction: UInt64 {
         case version = 0x8400_0000
         case systemOff = 0x8400_0008
         case systemReset = 0x8400_0009
+        case cpuOn = 0xC400_0003
+        case cpuOn32 = 0x8400_0003
         case features = 0x8400_000A
     }
 
-    private let vcpu: hv_vcpu_t
-    private let exitPtr: UnsafePointer<hv_vcpu_exit_t>
+    let vcpu: hv_vcpu_t
 
-    public init() throws(HypervisorError) {
-        var vcpu: hv_vcpu_t = 0
-        var exitPtr: UnsafeMutablePointer<hv_vcpu_exit_t>?
-        try hvCheck(hv_vcpu_create(&vcpu, &exitPtr, nil), context: "hv_vcpu_create")
-        guard let exitPtr else {
-            _ = hv_vcpu_destroy(vcpu)
-            throw .missingVCPUExitState
-        }
-        self.vcpu = vcpu
-        self.exitPtr = UnsafePointer(exitPtr)
-    }
-
-    deinit {
-        _ = hv_vcpu_destroy(vcpu)
-    }
-
-    public func configureBootState(
+    func configureBootState(
         entryPC: UInt64,
         stackPointer: UInt64,
-        dtbAddress: UInt64 = 0
+        x0: UInt64, cpuIndex: Int
     ) throws(HypervisorError) {
+        try hvCheck(hv_vcpu_set_sys_reg(vcpu, HV_SYS_REG_MPIDR_EL1, 0x8000_0000 | UInt64(cpuIndex)),
+                    context: "hv_vcpu_set_sys_reg(MPIDR_EL1)")
         try setRegister(HV_REG_CPSR, value: 0x3c5)
         try setRegister(HV_REG_PC, value: entryPC)
-        try setRegister(HV_REG_X0, value: dtbAddress)
+        try setRegister(HV_REG_X0, value: x0)
         try setRegister(HV_REG_X1, value: 0)
         try setRegister(HV_REG_X2, value: 0)
         try setRegister(HV_REG_X3, value: 0)
@@ -54,47 +128,21 @@ public final class VirtualCPU {
         )
     }
 
-    public func getX(_ index: Int) throws(HypervisorError) -> UInt64 {
+    private func getX(_ index: Int) throws(HypervisorError) -> UInt64 {
         guard let register = try generalPurposeRegister(index) else { return 0 }
         return try getRegister(register)
     }
 
-    public func setX(_ index: Int, value: UInt64) throws(HypervisorError) {
+    private func setX(_ index: Int, value: UInt64) throws(HypervisorError) {
         guard let register = try generalPurposeRegister(index) else { return }
         try setRegister(register, value: value)
     }
 
-    public func run(mmio: MMIODispatcher) throws(HypervisorError) -> VMExitStatus {
-        while true {
-            try hvCheck(hv_vcpu_run(vcpu), context: "hv_vcpu_run")
-            // SAFETY: Hypervisor owns exitPtr until vCPU destruction and updates it on exit.
-            let exit = exitPtr.pointee
-            switch exit.reason {
-            case HV_EXIT_REASON_CANCELED:
-                return .canceled
-            case HV_EXIT_REASON_EXCEPTION:
-                let exceptionClass = (exit.exception.syndrome >> 26) & 0x3F
-                switch exceptionClass {
-                case 0x24:
-                    let abort = try DataAbortSyndrome(esr: exit.exception.syndrome)
-                    try handleMMIO(abort, ipa: exit.exception.physical_address, mmio: mmio)
-                    let pc = try getRegister(HV_REG_PC)
-                    try setRegister(HV_REG_PC, value: pc &+ 4)
-                case 0x16:
-                    // HVC sets ELR_EL2 to the next instruction.
-                    if let status = try handleHVC(syndrome: exit.exception.syndrome) {
-                        return status
-                    }
-                default:
-                    throw .unsupportedExceptionClass(exceptionClass)
-                }
-            default:
-                throw .unsupportedExitReason(exit.reason.rawValue)
-            }
-        }
+    func advancePC() throws(HypervisorError) {
+        try setRegister(HV_REG_PC, value: getRegister(HV_REG_PC) &+ 4)
     }
 
-    private func handleHVC(syndrome: UInt64) throws(HypervisorError) -> VMExitStatus? {
+    func handleHVC(syndrome: UInt64, handler: any PSCIHandler) throws(HypervisorError) -> VMExitStatus? {
         guard syndrome & 0xFFFF == 0 else {
             try setX(0, value: UInt64.max)
             return nil
@@ -103,9 +151,14 @@ public final class VirtualCPU {
         case .version:
             try setX(0, value: 0x0001_0001)
         case .systemOff:
+            handler.psciSystemOff()
             return .systemOff
         case .systemReset:
+            handler.psciSystemReset()
             return .systemReset
+        case .cpuOn, .cpuOn32:
+            let result = try handler.psciCPUOn(targetMPIDR: getX(1), entryPoint: getX(2), contextID: getX(3))
+            try setX(0, value: UInt64(bitPattern: result))
         case .features:
             let supported = PSCIFunction(rawValue: try getX(1)) != nil
             try setX(0, value: supported ? 0 : UInt64.max)
@@ -115,7 +168,7 @@ public final class VirtualCPU {
         return nil
     }
 
-    private func handleMMIO(
+    func handleMMIO(
         _ abort: DataAbortSyndrome,
         ipa: UInt64,
         mmio: MMIODispatcher
