@@ -16,15 +16,17 @@ Require zero compiler warnings.
 
 ## Guest physical memory map
 
-The layout follows QEMU `virt` for UART0 and RAM.
+The layout follows QEMU `virt` for GICv2, UART0, and RAM.
 
 | Address or register | Purpose or initial value |
 | --- | --- |
+| `0x0800_0000` | GICv2 distributor, size `0x10000` |
+| `0x0801_0000` | GICv2 CPU interface, size `0x10000` |
 | `0x0900_0000` | PL011 UART0 MMIO, size `0x1000` |
 | `0x4000_0000` | Guest RAM base, mapped with `HV_MEMORY_READ \| HV_MEMORY_WRITE \| HV_MEMORY_EXEC` |
 | `0x4008_0000` | Default raw kernel load address and entry point |
 | `dtbIPA` | `ramBase + ramSize - 0x10000`, using the page-aligned size |
-| `X0`, `SP_EL1` | `dtbIPA` |
+| Boot CPU `X0`, `SP_EL1` | `dtbIPA` |
 | `X1`, `X2`, `X3` | Zero |
 | `CPSR` | `0x3c5`, EL1h with DAIF masked |
 | `SCTLR_EL1` | `0x00C5_0838`, RES1 bits set with MMU and caches disabled |
@@ -33,7 +35,16 @@ The layout follows QEMU `virt` for UART0 and RAM.
 It loads little-endian AArch64 `PT_LOAD` segments at `p_paddr`, falling back
 to `p_vaddr` when `p_paddr` is zero, zero-fills BSS, and uses `e_entry` as
 the initial `PC`. Other images load as raw binaries. The VM reserves the
-top 64 KiB of RAM for the generated FDT v17 blob.
+top 64 KiB of RAM for the generated FDT v17 blob and 64 KiB per vCPU below
+it for descending stacks. CPU i starts with `SP_EL1 = dtbIPA - i * 0x10000`.
+
+Each vCPU owns one Foundation.Thread for its full Hypervisor.framework
+lifetime. Create, configure, inject IRQs, unmask the timer, run, and destroy
+on that OS thread. Use `hv_vcpus_exit` to wake a vCPU across threads.
+
+GICv2 banks interrupts 0–31 per CPU and shares SPIs 32–63. A virtual timer
+exit sets PPI 27 pending on its CPU. A guest write of 27 to `GICC_EOIR`
+requests a virtual timer unmask on the owning thread before its next run.
 
 ## vCPU traps
 
@@ -47,6 +58,7 @@ top 64 KiB of RAM for the generated FDT v17 blob.
 | Function ID | PSCI call | Result |
 | --- | --- | --- |
 | `0x8400_0000` | `PSCI_VERSION` | Returns `0x0001_0001` in `X0` |
+| `0xC400_0003`, `0x8400_0003` | `CPU_ON` | Starts CPU `X1` at `X2` with context `X3` in its `X0` |
 | `0x8400_0008` | `SYSTEM_OFF` | Stops the VM with `.systemOff` |
 | `0x8400_0009` | `SYSTEM_RESET` | Stops the VM with `.systemReset` |
 | `0x8400_000A` | `PSCI_FEATURES` | Returns zero in `X0` if `X1` is one of these function IDs |
