@@ -1,0 +1,73 @@
+import Darwin
+import Foundation
+import KestrelCore
+
+@main
+struct KestrelCLI {
+    private static let bytesPerMiB = 1024 * 1024
+    private static let usage = "Usage: kestrel --kernel <path> [--ram-mb <mb>]\n"
+        + "  --ram-mb <mb>  Guest RAM in MiB (default 64)\n"
+        + "  --help         Show this help"
+
+    static func main() {
+        do {
+            var arguments = CommandLine.arguments.dropFirst()
+            var kernelPath: String?
+            var ramSize = 64 * bytesPerMiB
+            while let flag = arguments.popFirst() {
+                switch flag {
+                case "--help":
+                    print(usage)
+                    return
+                case "--kernel":
+                    kernelPath = try takeValue(for: flag, from: &arguments)
+                case "--ram-mb":
+                    let value = try takeValue(for: flag, from: &arguments)
+                    guard let mebibytes = Int(value), (1...Int.max / bytesPerMiB).contains(mebibytes) else {
+                        throw CLIError.invalidRAM(value)
+                    }
+                    ramSize = mebibytes * bytesPerMiB
+                default:
+                    throw CLIError.unknownArgument(flag)
+                }
+            }
+            guard let kernelPath else { throw CLIError.missingKernel }
+
+            let image = try Data(contentsOf: URL(fileURLWithPath: kernelPath))
+            let vm = try VirtualMachine(ramSize: ramSize)
+            try vm.loadKernel(image)
+            guard try vm.run() == .systemOff else { throw CLIError.canceled }
+        } catch {
+            try? FileHandle.standardError.write(contentsOf: Data("kestrel: \(error)\n".utf8))
+            exit(EXIT_FAILURE)
+        }
+    }
+
+    private static func takeValue(
+        for flag: String,
+        from arguments: inout ArraySlice<String>
+    ) throws(CLIError) -> String {
+        guard let value = arguments.popFirst(), !value.isEmpty, !value.hasPrefix("--") else {
+            throw .missingValue(flag)
+        }
+        return value
+    }
+
+    private enum CLIError: Error, CustomStringConvertible {
+        case missingKernel
+        case missingValue(String)
+        case invalidRAM(String)
+        case unknownArgument(String)
+        case canceled
+
+        var description: String {
+            switch self {
+            case .missingKernel: "Pass --kernel <path> to load a raw ARM64 image"
+            case let .missingValue(flag): "\(flag) requires a value"
+            case let .invalidRAM(value): "Invalid guest RAM size \(value) MiB"
+            case let .unknownArgument(flag): "Unknown argument \(flag)"
+            case .canceled: "Guest execution was canceled"
+            }
+        }
+    }
+}
