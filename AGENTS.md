@@ -22,10 +22,18 @@ The layout follows QEMU `virt` for UART0 and RAM.
 | --- | --- |
 | `0x0900_0000` | PL011 UART0 MMIO, size `0x1000` |
 | `0x4000_0000` | Guest RAM base, mapped with `HV_MEMORY_READ \| HV_MEMORY_WRITE \| HV_MEMORY_EXEC` |
-| `0x4008_0000` | Default kernel load address and initial `PC` |
-| `SP_EL1` | `ramBase + ramSize`, using the page-aligned size |
+| `0x4008_0000` | Default raw kernel load address and entry point |
+| `dtbIPA` | `ramBase + ramSize - 0x10000`, using the page-aligned size |
+| `X0`, `SP_EL1` | `dtbIPA` |
+| `X1`, `X2`, `X3` | Zero |
 | `CPSR` | `0x3c5`, EL1h with DAIF masked |
 | `SCTLR_EL1` | `0x00C5_0838`, RES1 bits set with MMU and caches disabled |
+
+`ELF64Loader` auto-detects ELF by magic on images of at least 64 bytes.
+It loads little-endian AArch64 `PT_LOAD` segments at `p_paddr`, falling back
+to `p_vaddr` when `p_paddr` is zero, zero-fills BSS, and uses `e_entry` as
+the initial `PC`. Other images load as raw binaries. The VM reserves the
+top 64 KiB of RAM for the generated FDT v17 blob.
 
 ## vCPU traps
 
@@ -33,11 +41,18 @@ The layout follows QEMU `virt` for UART0 and RAM.
   `SAS` (bits 23:22), `SRT` (bits 20:16, 31 is XZR), and `WNR` (bit 6).
   Dispatch MMIO using `exit.exception.physical_address` and advance
   `HV_REG_PC` by 4 after handling the access.
-- `EC = 0x16` is an AArch64 HVC. For `HVC #0`, inspect `X0`.
-  `0x8400_0008` is PSCI SYSTEM_OFF. `0xC400_0003` is PSCI CPU_ON and is
-  unsupported in Phase 1. Return `0xFFFF_FFFF_FFFF_FFFF` in `X0` for
-  unsupported calls. Leave `PC` alone because hardware already placed
-  `PC + 4` in `ELR_EL2`.
+- `EC = 0x16` is an AArch64 HVC. For `HVC #0`, dispatch PSCI by `X0`.
+  Leave `PC` alone because hardware already placed `PC + 4` in `ELR_EL2`.
+
+| Function ID | PSCI call | Result |
+| --- | --- | --- |
+| `0x8400_0000` | `PSCI_VERSION` | Returns `0x0001_0001` in `X0` |
+| `0x8400_0008` | `SYSTEM_OFF` | Stops the VM with `.systemOff` |
+| `0x8400_0009` | `SYSTEM_RESET` | Stops the VM with `.systemReset` |
+| `0x8400_000A` | `PSCI_FEATURES` | Returns zero in `X0` if `X1` is one of these function IDs |
+
+Unsupported HVC calls and PSCI feature queries return `0xFFFF_FFFF_FFFF_FFFF`
+in `X0`.
 
 ## Git and code
 
