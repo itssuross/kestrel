@@ -1,0 +1,159 @@
+import Foundation
+
+extension PL011UART {
+    public static let defaultBaseAddress = PL011UART().baseAddress
+    public static let defaultSize = PL011UART().size
+}
+
+public enum DeviceTreeBuilder {
+    public static func buildVirtDTB(
+        ramBase: UInt64,
+        ramSize: UInt64,
+        uartBase: UInt64 = PL011UART.defaultBaseAddress,
+        uartSize: UInt64 = PL011UART.defaultSize
+    ) -> Data {
+        let uartNode = "pl011@\(String(uartBase, radix: 16))"
+        var tree = Structure()
+        tree.beginNode("")
+        tree.property("#address-cells", [2])
+        tree.property("#size-cells", [2])
+        tree.property("compatible", "linux,dummy-virt")
+        tree.property("model", "Kestrel ARM64 Virtual Machine")
+
+        tree.beginNode("chosen")
+        tree.property("stdout-path", "/\(uartNode)")
+        tree.endNode()
+
+        tree.beginNode("cpus")
+        tree.property("#address-cells", [1])
+        tree.property("#size-cells", [0])
+        tree.beginNode("cpu@0")
+        tree.property("device_type", "cpu")
+        tree.property("compatible", "arm,arm-v8")
+        tree.property("reg", [0])
+        tree.property("enable-method", "psci")
+        tree.endNode()
+        tree.endNode()
+
+        tree.beginNode("memory@\(String(ramBase, radix: 16))")
+        tree.property("device_type", "memory")
+        tree.property("reg", cells(ramBase) + cells(ramSize))
+        tree.endNode()
+
+        tree.beginNode(uartNode)
+        tree.property("compatible", "arm,pl011\0arm,primecell")
+        tree.property("reg", cells(uartBase) + cells(uartSize))
+        tree.property("clock-names", "uartclk\0apb_pclk")
+        tree.endNode()
+
+        tree.beginNode("psci")
+        tree.property("compatible", "arm,psci-1.0\0arm,psci-0.2")
+        tree.property("method", "hvc")
+        tree.endNode()
+
+        tree.endNode()
+        tree.finish()
+
+        let headerSize: UInt32 = 40
+        let reservations = Data(repeating: 0, count: 16)
+        let structureOffset = headerSize + UInt32(reservations.count)
+        let stringsOffset = structureOffset + UInt32(tree.bytes.count)
+        let header: [UInt32] = [
+            0xD00D_FEED,
+            stringsOffset + UInt32(tree.strings.count),
+            structureOffset,
+            stringsOffset,
+            headerSize,
+            17,
+            16,
+            0,
+            UInt32(tree.strings.count),
+            UInt32(tree.bytes.count),
+        ]
+        var blob = Data()
+        for word in header {
+            append(word, to: &blob)
+        }
+        blob.append(reservations)
+        blob.append(tree.bytes)
+        blob.append(tree.strings)
+        return blob
+    }
+
+    private static func cells(_ value: UInt64) -> [UInt32] {
+        [UInt32(value >> 32), UInt32(truncatingIfNeeded: value)]
+    }
+
+    private static func append(_ word: UInt32, to bytes: inout Data) {
+        withUnsafeBytes(of: word.bigEndian) { bytes.append(contentsOf: $0) }
+    }
+
+    private enum Token: UInt32 {
+        case beginNode = 1
+        case endNode = 2
+        case property = 3
+        case nop = 4
+        case end = 9
+    }
+
+    private struct Structure {
+        private(set) var bytes = Data()
+        private(set) var strings = Data()
+        private var nameOffsets: [String: UInt32] = [:]
+
+        mutating func beginNode(_ name: String) {
+            appendToken(.beginNode)
+            bytes.append(contentsOf: name.utf8)
+            bytes.append(0)
+            align()
+        }
+
+        mutating func endNode() {
+            appendToken(.endNode)
+        }
+
+        mutating func property(_ name: String, _ value: String) {
+            var data = Data(value.utf8)
+            data.append(0)
+            property(name, data)
+        }
+
+        mutating func property(_ name: String, _ value: [UInt32]) {
+            var data = Data()
+            for word in value {
+                DeviceTreeBuilder.append(word, to: &data)
+            }
+            property(name, data)
+        }
+
+        mutating func finish() {
+            appendToken(.end)
+        }
+
+        private mutating func property(_ name: String, _ value: Data) {
+            let offset = stringOffset(for: name)
+            appendToken(.property)
+            DeviceTreeBuilder.append(UInt32(value.count), to: &bytes)
+            DeviceTreeBuilder.append(offset, to: &bytes)
+            bytes.append(value)
+            align()
+        }
+
+        private mutating func stringOffset(for name: String) -> UInt32 {
+            if let offset = nameOffsets[name] { return offset }
+            let offset = UInt32(strings.count)
+            strings.append(contentsOf: name.utf8)
+            strings.append(0)
+            nameOffsets[name] = offset
+            return offset
+        }
+
+        private mutating func appendToken(_ token: Token) {
+            DeviceTreeBuilder.append(token.rawValue, to: &bytes)
+        }
+
+        private mutating func align() {
+            bytes.append(Data(repeating: 0, count: (4 - bytes.count % 4) % 4))
+        }
+    }
+}
