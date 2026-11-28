@@ -2,10 +2,18 @@ import Hypervisor
 
 public enum VMExitStatus: Equatable, Sendable {
     case systemOff
+    case systemReset
     case canceled
 }
 
 public final class VirtualCPU {
+    private enum PSCIFunction: UInt64 {
+        case version = 0x8400_0000
+        case systemOff = 0x8400_0008
+        case systemReset = 0x8400_0009
+        case features = 0x8400_000A
+    }
+
     private let vcpu: hv_vcpu_t
     private let exitPtr: UnsafePointer<hv_vcpu_exit_t>
 
@@ -27,10 +35,15 @@ public final class VirtualCPU {
 
     public func configureBootState(
         entryPC: UInt64,
-        stackPointer: UInt64
+        stackPointer: UInt64,
+        dtbAddress: UInt64 = 0
     ) throws(HypervisorError) {
         try setRegister(HV_REG_CPSR, value: 0x3c5)
         try setRegister(HV_REG_PC, value: entryPC)
+        try setRegister(HV_REG_X0, value: dtbAddress)
+        try setRegister(HV_REG_X1, value: 0)
+        try setRegister(HV_REG_X2, value: 0)
+        try setRegister(HV_REG_X3, value: 0)
         try hvCheck(
             hv_vcpu_set_sys_reg(vcpu, HV_SYS_REG_SP_EL1, stackPointer),
             context: "hv_vcpu_set_sys_reg(SP_EL1)"
@@ -68,9 +81,10 @@ public final class VirtualCPU {
                     let pc = try getRegister(HV_REG_PC)
                     try setRegister(HV_REG_PC, value: pc &+ 4)
                 case 0x16:
-                    if try getX(0) == 0x8400_0008 { return .systemOff }
                     // HVC sets ELR_EL2 to the next instruction.
-                    try setX(0, value: UInt64.max)
+                    if let status = try handleHVC(syndrome: exit.exception.syndrome) {
+                        return status
+                    }
                 default:
                     throw .unsupportedExceptionClass(exceptionClass)
                 }
@@ -78,6 +92,27 @@ public final class VirtualCPU {
                 throw .unsupportedExitReason(exit.reason.rawValue)
             }
         }
+    }
+
+    private func handleHVC(syndrome: UInt64) throws(HypervisorError) -> VMExitStatus? {
+        guard syndrome & 0xFFFF == 0 else {
+            try setX(0, value: UInt64.max)
+            return nil
+        }
+        switch PSCIFunction(rawValue: try getX(0)) {
+        case .version:
+            try setX(0, value: 0x0001_0001)
+        case .systemOff:
+            return .systemOff
+        case .systemReset:
+            return .systemReset
+        case .features:
+            let supported = PSCIFunction(rawValue: try getX(1)) != nil
+            try setX(0, value: supported ? 0 : UInt64.max)
+        case nil:
+            try setX(0, value: UInt64.max)
+        }
+        return nil
     }
 
     private func handleMMIO(
