@@ -10,14 +10,17 @@ public enum DeviceTreeBuilder {
         ramBase: UInt64,
         ramSize: UInt64,
         uartBase: UInt64 = PL011UART.defaultBaseAddress,
-        uartSize: UInt64 = PL011UART.defaultSize
+        uartSize: UInt64 = PL011UART.defaultSize,
+        cpuCount: Int = 1
     ) -> Data {
+        precondition((1...8).contains(cpuCount))
         let uartNode = "pl011@\(String(uartBase, radix: 16))"
         var tree = Structure()
         tree.beginNode("")
         tree.property("#address-cells", [2])
         tree.property("#size-cells", [2])
         tree.property("compatible", "linux,dummy-virt")
+        tree.property("interrupt-parent", [1])
         tree.property("model", "Kestrel ARM64 Virtual Machine")
 
         tree.beginNode("chosen")
@@ -27,12 +30,14 @@ public enum DeviceTreeBuilder {
         tree.beginNode("cpus")
         tree.property("#address-cells", [1])
         tree.property("#size-cells", [0])
-        tree.beginNode("cpu@0")
-        tree.property("device_type", "cpu")
-        tree.property("compatible", "arm,arm-v8")
-        tree.property("reg", [0])
-        tree.property("enable-method", "psci")
-        tree.endNode()
+        for i in 0..<cpuCount {
+            tree.beginNode("cpu@\(i)")
+            tree.property("device_type", "cpu")
+            tree.property("compatible", "arm,arm-v8")
+            tree.property("reg", [UInt32(i)])
+            tree.property("enable-method", "psci")
+            tree.endNode()
+        }
         tree.endNode()
 
         tree.beginNode("memory@\(String(ramBase, radix: 16))")
@@ -40,7 +45,22 @@ public enum DeviceTreeBuilder {
         tree.property("reg", cells(ramBase) + cells(ramSize))
         tree.endNode()
 
+        tree.beginNode("intc@8000000")
+        tree.property("compatible", "arm,cortex-a15-gic")
+        tree.property("#interrupt-cells", [3])
+        tree.property("interrupt-controller", [])
+        tree.property("phandle", [1])
+        tree.property("reg", [0, 0x0800_0000, 0, 0x10000, 0, 0x0801_0000, 0, 0x10000])
+        tree.endNode()
+
+        tree.beginNode("timer")
+        tree.property("compatible", "arm,armv8-timer")
+        tree.property("always-on", [])
+        tree.property("interrupts", [1, 13, 0xf08, 1, 14, 0xf08, 1, 11, 0xf08, 1, 10, 0xf08])
+        tree.endNode()
+
         tree.beginNode(uartNode)
+        tree.property("interrupts", [0, 1, 4])
         tree.property("compatible", "arm,pl011\0arm,primecell")
         tree.property("reg", cells(uartBase) + cells(uartSize))
         tree.property("clock-names", "uartclk\0apb_pclk")
