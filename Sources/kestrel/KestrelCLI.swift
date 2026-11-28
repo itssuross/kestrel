@@ -5,8 +5,9 @@ import KestrelCore
 @main
 struct KestrelCLI {
     private static let bytesPerMiB = 1024 * 1024
-    private static let usage = "Usage: kestrel --kernel <path> [--ram-mb <mb>]\n"
+    private static let usage = "Usage: kestrel --kernel <path> [--ram-mb <mb>] [--verbose]\n"
         + "  --ram-mb <mb>  Guest RAM in MiB (default 64)\n"
+        + "  --verbose      Show image format, entry point, and DTB IPA\n"
         + "  --help         Show this help"
 
     static func main() {
@@ -14,6 +15,7 @@ struct KestrelCLI {
             var arguments = CommandLine.arguments.dropFirst()
             var kernelPath: String?
             var ramSize = 64 * bytesPerMiB
+            var verbose = false
             while let flag = arguments.popFirst() {
                 switch flag {
                 case "--help":
@@ -27,6 +29,8 @@ struct KestrelCLI {
                         throw CLIError.invalidRAM(value)
                     }
                     ramSize = mebibytes * bytesPerMiB
+                case "--verbose":
+                    verbose = true
                 default:
                     throw CLIError.unknownArgument(flag)
                 }
@@ -35,8 +39,19 @@ struct KestrelCLI {
 
             let image = try Data(contentsOf: URL(fileURLWithPath: kernelPath))
             let vm = try VirtualMachine(ramSize: ramSize)
-            try vm.loadKernel(image)
-            guard try vm.run() == .systemOff else { throw CLIError.canceled }
+            let loaded = try vm.loadKernel(image)
+            if verbose {
+                let entryPoint = String(loaded.entryPoint, radix: 16)
+                let dtbIPA = String(vm.dtbIPA, radix: 16)
+                let diagnostic = "kestrel: format=\(loaded.format.rawValue) entry=0x\(entryPoint) dtb=0x\(dtbIPA)\n"
+                try? FileHandle.standardError.write(contentsOf: Data(diagnostic.utf8))
+            }
+            switch try vm.run() {
+            case .systemOff, .systemReset:
+                return
+            case .canceled:
+                throw CLIError.canceled
+            }
         } catch {
             try? FileHandle.standardError.write(contentsOf: Data("kestrel: \(error)\n".utf8))
             exit(EXIT_FAILURE)
@@ -62,7 +77,7 @@ struct KestrelCLI {
 
         var description: String {
             switch self {
-            case .missingKernel: "Pass --kernel <path> to load a raw ARM64 image"
+            case .missingKernel: "Pass --kernel <path> to load an ELF64 or raw ARM64 image"
             case let .missingValue(flag): "\(flag) requires a value"
             case let .invalidRAM(value): "Invalid guest RAM size \(value) MiB"
             case let .unknownArgument(flag): "Unknown argument \(flag)"
