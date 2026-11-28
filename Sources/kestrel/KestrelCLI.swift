@@ -5,9 +5,10 @@ import KestrelCore
 @main
 struct KestrelCLI {
     private static let bytesPerMiB = 1024 * 1024
-    private static let usage = "Usage: kestrel --kernel <path> [--ram-mb <mb>] [--verbose]\n"
+    private static let usage = "Usage: kestrel --kernel <path> [--ram-mb <mb>] [--cpus <count>] [--verbose]\n"
         + "  --ram-mb <mb>  Guest RAM in MiB (default 64)\n"
-        + "  --verbose      Show image format, entry point, and DTB IPA\n"
+        + "  --cpus <count> Number of vCPUs, 1 through 8 (default 1)\n"
+        + "  --verbose      Show image format, entry point, DTB IPA, and vCPU count\n"
         + "  --help         Show this help"
 
     static func main() {
@@ -15,6 +16,7 @@ struct KestrelCLI {
             var arguments = CommandLine.arguments.dropFirst()
             var kernelPath: String?
             var ramSize = 64 * bytesPerMiB
+            var cpuCount = 1
             var verbose = false
             while let flag = arguments.popFirst() {
                 switch flag {
@@ -29,6 +31,12 @@ struct KestrelCLI {
                         throw CLIError.invalidRAM(value)
                     }
                     ramSize = mebibytes * bytesPerMiB
+                case "--cpus":
+                    let value = try takeValue(for: flag, from: &arguments)
+                    guard let count = Int(value), (1...8).contains(count) else {
+                        throw CLIError.invalidCPUCount(value)
+                    }
+                    cpuCount = count
                 case "--verbose":
                     verbose = true
                 default:
@@ -38,12 +46,12 @@ struct KestrelCLI {
             guard let kernelPath else { throw CLIError.missingKernel }
 
             let image = try Data(contentsOf: URL(fileURLWithPath: kernelPath))
-            let vm = try VirtualMachine(ramSize: ramSize)
+            let vm = try VirtualMachine(ramSize: ramSize, cpuCount: cpuCount)
             let loaded = try vm.loadKernel(image)
             if verbose {
                 let entryPoint = String(loaded.entryPoint, radix: 16)
                 let dtbIPA = String(vm.dtbIPA, radix: 16)
-                let diagnostic = "kestrel: format=\(loaded.format.rawValue) entry=0x\(entryPoint) dtb=0x\(dtbIPA)\n"
+                let diagnostic = "kestrel: format=\(loaded.format.rawValue) entry=0x\(entryPoint) dtb=0x\(dtbIPA) cpus=\(cpuCount)\n"
                 try? FileHandle.standardError.write(contentsOf: Data(diagnostic.utf8))
             }
             switch try vm.run() {
@@ -71,6 +79,7 @@ struct KestrelCLI {
     private enum CLIError: Error, CustomStringConvertible {
         case missingKernel
         case missingValue(String)
+        case invalidCPUCount(String)
         case invalidRAM(String)
         case unknownArgument(String)
         case canceled
@@ -79,6 +88,7 @@ struct KestrelCLI {
             switch self {
             case .missingKernel: "Pass --kernel <path> to load an ELF64 or raw ARM64 image"
             case let .missingValue(flag): "\(flag) requires a value"
+            case let .invalidCPUCount(value): "Invalid vCPU count \(value), expected 1 through 8"
             case let .invalidRAM(value): "Invalid guest RAM size \(value) MiB"
             case let .unknownArgument(flag): "Unknown argument \(flag)"
             case .canceled: "Guest execution was canceled"
