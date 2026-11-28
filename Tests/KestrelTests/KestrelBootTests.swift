@@ -64,6 +64,166 @@ final class KestrelBootTests: XCTestCase {
         XCTAssertEqual(capture.text, "ELF64+DTB OK\n")
     }
 
+    func testVirtualTimerIRQPreemption() throws {
+        if try runInSignedXCTest(method: String(#function.dropLast(2))) { return }
+        let guest = """
+            adr x8, Lvectors
+            msr VBAR_EL1, x8
+            isb
+            adr x9, Lflag
+            mov x10, #0x08000000
+            mov x11, #0x08010000
+            mov w12, #1
+            str w12, [x10]
+            mov w13, #(1 << 27)
+            str w13, [x10, #0x100]
+            mov w13, #0xf0
+            str w13, [x11, #4]
+            str w12, [x11]
+            mov x13, #1000
+            msr CNTV_TVAL_EL0, x13
+            msr CNTV_CTL_EL0, x12
+            isb
+            msr DAIFClr, #2
+            mov w15, #0x10000000
+        Lwait:
+            ldr w14, [x9]
+            cmp w14, #27
+            b.eq Lsuccess
+            subs w15, w15, #1
+            b.ne Lwait
+            b Lfailure
+        Lflag:
+            .long 0
+            .balign 2048
+        Lvectors:
+            .space 0x280
+            ldr w16, [x11, #0x0c]
+            str w16, [x9]
+            str w16, [x11, #0x10]
+            msr CNTV_CTL_EL0, xzr
+            isb
+            eret
+            .space 0x800 - (. - Lvectors)
+        """
+        try bootGuest(guest, cpuCount: 1, message: "VTIMER IRQ OK")
+    }
+
+    func testSMPMultiCoreCPUOnAndSGI() throws {
+        if try runInSignedXCTest(method: String(#function.dropLast(2))) { return }
+        let guest = """
+            mov x10, #0x08000000
+            mov x11, #0x08010000
+            mov w12, #1
+            str w12, [x10]
+            mov w13, #0xf0
+            str w13, [x11, #4]
+            str w12, [x11]
+            movz w0, #3
+            movk w0, #0xc400, lsl #16
+            mov x1, #1
+            adr x2, Lsecondary
+            mov x3, #0x1337
+            hvc #0
+            cbnz x0, Lfailure
+            adr x9, Lmailbox
+            movz w8, #0xbabe
+            movk w8, #0xcafe, lsl #16
+            mov w15, #0x10000000
+        Lpoll:
+            ldar w7, [x9]
+            cmp w7, w8
+            b.eq Lsend
+            subs w15, w15, #1
+            b.ne Lpoll
+            b Lfailure
+        Lsend:
+            movz w8, #5
+            movk w8, #2, lsl #16
+            str w8, [x10, #0xf00]
+            mov w15, #0x10000000
+        LpollAck:
+            ldar w7, [x9]
+            cmp w7, #5
+            b.eq Lsuccess
+            subs w15, w15, #1
+            b.ne LpollAck
+            b Lfailure
+        Lsecondary:
+            mov x4, #0x1337
+            cmp x0, x4
+            b.ne Lfailure
+            mov x11, #0x08010000
+            mov w13, #0xf0
+            str w13, [x11, #4]
+            mov w12, #1
+            str w12, [x11]
+            adr x9, Lmailbox
+            movz w8, #0xbabe
+            movk w8, #0xcafe, lsl #16
+            stlr w8, [x9]
+        LwaitSGI:
+            wfi
+            ldr w7, [x11, #0x0c]
+            cmp w7, #1023
+            b.eq LwaitSGI
+            str w7, [x11, #0x10]
+            stlr w7, [x9]
+        Lidle:
+            wfi
+            b Lidle
+        Lmailbox:
+            .long 0
+        """
+        try bootGuest(guest, cpuCount: 2, message: "SMP 2-CORE OK")
+    }
+
+    private func bootGuest(_ program: String, cpuCount: Int, message: String) throws {
+        let source = program + """
+
+        Lfailure:
+            movz w0, #9
+            b Lhalt
+        Lsuccess:
+            mov x1, #0x09000000
+            adr x2, Lmessage
+        Lprint:
+            ldrb w3, [x2], #1
+            cbz w3, Loff
+            strb w3, [x1]
+            b Lprint
+        Loff:
+            movz w0, #8
+        Lhalt:
+            movk w0, #0x8400, lsl #16
+            hvc #0
+        Lmessage:
+            .asciz "\(message)\\n"
+        """
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        try source.write(to: directory.appendingPathComponent("guest.s"), atomically: true, encoding: .utf8)
+        for arguments in [
+            ["clang", "-arch", "arm64", "-c", "guest.s", "-o", "guest.o"],
+            ["segedit", "guest.o", "-extract", "__TEXT", "__text", "guest.bin"],
+        ] {
+            let tool = Process()
+            tool.currentDirectoryURL = directory
+            tool.executableURL = URL(fileURLWithPath: "/usr/bin/xcrun")
+            tool.arguments = arguments
+            try tool.run()
+            tool.waitUntilExit()
+            guard tool.terminationStatus == 0 else { return XCTFail("Guest assembly failed with \(arguments[0])") }
+        }
+        let image = try Data(contentsOf: directory.appendingPathComponent("guest.bin"))
+        let capture = UARTCapture()
+        let vm = try VirtualMachine(ramSizeBytes: 64 * 1024 * 1024, cpuCount: cpuCount, uartSink: capture.append)
+        try vm.loadKernel(image)
+        XCTAssertEqual(try vm.run(), .systemOff)
+        XCTAssertEqual(capture.text, message + "\n")
+    }
+
     private func makeELFImage(_ payload: Data, loadIPA: UInt64, bssSize: Int) -> Data {
         let headerSize: UInt16 = 64
         let programHeaderSize: UInt16 = 56
