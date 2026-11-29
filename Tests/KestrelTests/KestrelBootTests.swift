@@ -178,7 +178,219 @@ final class KestrelBootTests: XCTestCase {
         try bootGuest(guest, cpuCount: 2, message: "SMP 2-CORE OK")
     }
 
-    private func bootGuest(_ program: String, cpuCount: Int, message: String) throws {
+    func testVirtIOBlockReadWriteFlushAndIRQ() throws {
+        if try runInSignedXCTest(method: String(#function.dropLast(2))) { return }
+        var disk = Data(repeating: 0, count: 16 * 512)
+        let boot = Data("BOOTSECT".utf8)
+        disk.replaceSubrange(0..<boot.count, with: boot)
+        let storage = MemoryBlockStorage(data: disk)
+        let guest = """
+        Lstart:
+            mov x19, #0x0a000000
+            mov x20, #0x08010000
+            adr x21, LirqCount
+            adr x22, Lavail
+            adr x23, Lused
+            adr x24, Lstatus
+            adr x0, Lvectors
+            msr VBAR_EL1, x0
+            isb
+            mov x1, #0x08000000
+            mov w0, #1
+            str w0, [x1]
+            mov w2, #(1 << 16)
+            str w2, [x1, #0x104]
+            mov w2, #0xf0
+            str w2, [x20, #4]
+            str w0, [x20]
+            msr DAIFClr, #2
+
+            ldr w0, [x19]
+            movz w1, #0x6976
+            movk w1, #0x7472, lsl #16
+            cmp w0, w1
+            b.ne Lfailure
+            ldr w0, [x19, #4]
+            cmp w0, #2
+            b.ne Lfailure
+            ldr w0, [x19, #8]
+            cmp w0, #2
+            b.ne Lfailure
+            ldr x0, [x19, #0x100]
+            cmp x0, #16
+            b.ne Lfailure
+            str wzr, [x19, #0x70]
+            mov w0, #1
+            str w0, [x19, #0x70]
+            mov w0, #3
+            str w0, [x19, #0x70]
+            str wzr, [x19, #0x14]
+            ldr w0, [x19, #0x10]
+            tbz w0, #9, Lfailure
+            mov w0, #(1 << 9)
+            str wzr, [x19, #0x24]
+            str w0, [x19, #0x20]
+            mov w0, #1
+            str w0, [x19, #0x14]
+            ldr w1, [x19, #0x10]
+            tbz w1, #0, Lfailure
+            str w0, [x19, #0x24]
+            str w0, [x19, #0x20]
+            mov w0, #11
+            str w0, [x19, #0x70]
+            ldr w1, [x19, #0x70]
+            cmp w1, w0
+            b.ne Lfailure
+            str wzr, [x19, #0x30]
+            ldr w1, [x19, #0x34]
+            cmp w1, #256
+            b.ne Lfailure
+            mov w0, #8
+            str w0, [x19, #0x38]
+            adr x0, Ldesc
+            str w0, [x19, #0x80]
+            str wzr, [x19, #0x84]
+            str w22, [x19, #0x90]
+            str wzr, [x19, #0x94]
+            str w23, [x19, #0xa0]
+            str wzr, [x19, #0xa4]
+            mov w0, #1
+            str w0, [x19, #0x44]
+            mov w0, #15
+            str w0, [x19, #0x70]
+
+            mov w25, #1
+            mov w26, #0
+            mov w27, #1
+            bl Lsubmit
+            mov w25, #2
+            mov w26, #3
+            bl Lsubmit
+            mov w25, #3
+            mov w26, #5
+            mov w27, #513
+            bl Lsubmit
+            adr x1, Lout
+            adr x2, Lin
+            mov w3, #512
+        Lcompare:
+            ldrb w4, [x1], #1
+            ldrb w5, [x2], #1
+            cmp w4, w5
+            b.ne Lfailure
+            subs w3, w3, #1
+            b.ne Lcompare
+            b Lsuccess
+
+        Lsubmit:
+            mov w0, #0xff
+            strb w0, [x24]
+            dmb oshst
+            strh w25, [x22, #2]
+            dsb oshst
+            str wzr, [x19, #0x50]
+            mov w1, #0x100000
+        LwaitIRQ:
+            ldr w0, [x21]
+            cmp w0, w25
+            b.eq Lcompleted
+            subs w1, w1, #1
+            b.ne LwaitIRQ
+            b Lfailure
+        Lcompleted:
+            ldrh w0, [x23, #2]
+            cmp w0, w25
+            b.ne Lfailure
+            dmb oshld
+            sub w0, w25, #1
+            add x1, x23, x0, lsl #3
+            ldr w0, [x1, #4]
+            cmp w0, w26
+            b.ne Lfailure
+            ldr w0, [x1, #8]
+            cmp w0, w27
+            b.ne Lfailure
+            ldrb w0, [x24]
+            cbnz w0, Lfailure
+            ldr w0, [x19, #0x60]
+            cbnz w0, Lfailure
+            ret
+
+            .balign 2048
+        Lvectors:
+            .space 0x280
+            ldr w16, [x20, #0x0c]
+            cmp w16, #48
+            b.ne Lfailure
+            ldr w17, [x19, #0x60]
+            cmp w17, #1
+            b.ne Lfailure
+            str w17, [x19, #0x64]
+            str w16, [x20, #0x10]
+            ldr w17, [x21]
+            add w17, w17, #1
+            str w17, [x21]
+            eret
+            .space 0x800 - (. - Lvectors)
+
+        Ldesc:
+            .quad 0x40080000 + (LwriteHeader - Lstart)
+            .long 16
+            .short 1, 1
+            .quad 0x40080000 + (Lout - Lstart)
+            .long 512
+            .short 1, 2
+            .quad 0x40080000 + (Lstatus - Lstart)
+            .long 1
+            .short 2, 0
+            .quad 0x40080000 + (LflushHeader - Lstart)
+            .long 16
+            .short 1, 4
+            .quad 0x40080000 + (Lstatus - Lstart)
+            .long 1
+            .short 2, 0
+            .quad 0x40080000 + (LreadHeader - Lstart)
+            .long 16
+            .short 1, 6
+            .quad 0x40080000 + (Lin - Lstart)
+            .long 512
+            .short 3, 7
+            .quad 0x40080000 + (Lstatus - Lstart)
+            .long 1
+            .short 2, 0
+        Lavail:
+            .short 0, 0, 0, 3, 5
+            .space 10
+        Lused:
+            .space 68
+        LwriteHeader:
+            .long 1, 0
+            .quad 2
+        LflushHeader:
+            .long 4, 0
+            .quad 0
+        LreadHeader:
+            .long 0, 0
+            .quad 2
+        LirqCount:
+            .long 0
+        Lstatus:
+            .byte 0xff
+        Lout:
+            .ascii "KESTREL-BLK!"
+            .space 500
+        Lin:
+            .fill 512, 1, 0xff
+            .balign 4
+        """
+        try bootGuest(guest, cpuCount: 1, message: "VIRTIO BLK OK", blockStorage: storage)
+        let sector = try storage.readSectors(startSector: 2, count: 1)
+        XCTAssertEqual(sector.prefix(12), Data("KESTREL-BLK!".utf8))
+    }
+
+    private func bootGuest(
+        _ program: String, cpuCount: Int, message: String, blockStorage: (any BlockStorage)? = nil
+    ) throws {
         let source = program + """
 
         Lfailure:
@@ -218,7 +430,9 @@ final class KestrelBootTests: XCTestCase {
         }
         let image = try Data(contentsOf: directory.appendingPathComponent("guest.bin"))
         let capture = UARTCapture()
-        let vm = try VirtualMachine(ramSizeBytes: 64 * 1024 * 1024, cpuCount: cpuCount, uartSink: capture.append)
+        let vm = try VirtualMachine(
+            ramSizeBytes: 64 * 1024 * 1024, cpuCount: cpuCount, blockStorage: blockStorage, uartSink: capture.append
+        )
         try vm.loadKernel(image)
         XCTAssertEqual(try vm.run(), .systemOff)
         XCTAssertEqual(capture.text, message + "\n")
