@@ -23,6 +23,7 @@ The layout follows QEMU `virt` for GICv2, UART0, and RAM.
 | `0x0800_0000` | GICv2 distributor, size `0x10000` |
 | `0x0801_0000` | GICv2 CPU interface, size `0x10000` |
 | `0x0900_0000` | PL011 UART0 MMIO, size `0x1000` |
+| `0x0a00_0000` | VirtIO-MMIO v2 block transport, size `0x1000`, SPI 16 (INTID 48) |
 | `0x4000_0000` | Guest RAM base, mapped with `HV_MEMORY_READ \| HV_MEMORY_WRITE \| HV_MEMORY_EXEC` |
 | `0x4008_0000` | Default raw kernel load address and entry point |
 | `dtbIPA` | `ramBase + ramSize - 0x10000`, using the page-aligned size |
@@ -40,11 +41,17 @@ it for descending stacks. CPU i starts with `SP_EL1 = dtbIPA - i * 0x10000`.
 
 Each vCPU owns one Foundation.Thread for its full Hypervisor.framework
 lifetime. Create, configure, inject IRQs, unmask the timer, run, and destroy
-on that OS thread. Use `hv_vcpus_exit` to wake a vCPU across threads.
+on that OS thread. Cross-thread wakeups use
+`hv_vcpus_exit(&handle, 1)`.
 
 GICv2 banks interrupts 0–31 per CPU and shares SPIs 32–63. A virtual timer
 exit sets PPI 27 pending on its CPU. A guest write of 27 to `GICC_EOIR`
 requests a virtual timer unmask on the owning thread before its next run.
+
+With block storage attached, the FDT exposes `/virtio_mmio@a000000`.
+Queue 0 uses a split virtqueue of up to 256 descriptors. Read and write
+requests use 512-byte sectors. A flush synchronizes the backing store.
+Used-ring completions raise SPI 16, targeted to CPU 0 by default.
 
 ## vCPU traps
 
