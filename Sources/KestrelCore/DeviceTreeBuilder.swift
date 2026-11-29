@@ -11,7 +11,8 @@ public enum DeviceTreeBuilder {
         ramSize: UInt64,
         uartBase: UInt64 = PL011UART.defaultBaseAddress,
         uartSize: UInt64 = PL011UART.defaultSize,
-        cpuCount: Int = 1
+        cpuCount: Int = 1,
+        hasVirtIOBlock: Bool = false
     ) -> Data {
         precondition((1...8).contains(cpuCount))
         let uartNode = "pl011@\(String(uartBase, radix: 16))"
@@ -65,6 +66,16 @@ public enum DeviceTreeBuilder {
         tree.property("reg", cells(uartBase) + cells(uartSize))
         tree.property("clock-names", "uartclk\0apb_pclk")
         tree.endNode()
+
+        if hasVirtIOBlock {
+            let base = VirtIOBlockDevice.defaultBaseAddress
+            tree.beginNode("virtio_mmio@\(String(base, radix: 16))")
+            tree.property("compatible", "virtio,mmio")
+            tree.property("reg", cells(base) + cells(VirtIOBlockDevice.defaultSize))
+            tree.property("interrupts", [0, VirtIOBlockDevice.defaultIRQIntID - 32, 1])
+            tree.property("dma-coherent", [])
+            tree.endNode()
+        }
 
         tree.beginNode("psci")
         tree.property("compatible", "arm,psci-1.0\0arm,psci-0.2")
