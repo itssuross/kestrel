@@ -76,7 +76,43 @@ public final class GuestMemory {
         return Data(bytes: buffer.advanced(by: offset), count: count)
     }
 
-    private func checkedOffset(ipa: UInt64, count: Int) throws(HypervisorError) -> Int {
+    private func readScalar<T: FixedWidthInteger>(atIPA ipa: UInt64) throws(HypervisorError) -> T {
+        let offset = try checkedOffset(ipa: ipa, count: MemoryLayout<T>.size)
+        // SAFETY: checkedOffset bounds the load, and DMA fields may be unaligned.
+        return T(littleEndian: buffer.loadUnaligned(fromByteOffset: offset, as: T.self))
+    }
+
+    private func writeScalar<T: FixedWidthInteger>(_ value: T, atIPA ipa: UInt64) throws(HypervisorError) {
+        let offset = try checkedOffset(ipa: ipa, count: MemoryLayout<T>.size)
+        // SAFETY: storeBytes copies the checked byte range without requiring alignment.
+        buffer.storeBytes(of: value.littleEndian, toByteOffset: offset, as: T.self)
+    }
+
+    public func readUInt16(atIPA ipa: UInt64) throws(HypervisorError) -> UInt16 {
+        try readScalar(atIPA: ipa)
+    }
+
+    public func readUInt32(atIPA ipa: UInt64) throws(HypervisorError) -> UInt32 {
+        try readScalar(atIPA: ipa)
+    }
+
+    public func readUInt64(atIPA ipa: UInt64) throws(HypervisorError) -> UInt64 {
+        try readScalar(atIPA: ipa)
+    }
+
+    public func writeUInt16(_ value: UInt16, atIPA ipa: UInt64) throws(HypervisorError) {
+        try writeScalar(value, atIPA: ipa)
+    }
+
+    public func writeUInt32(_ value: UInt32, atIPA ipa: UInt64) throws(HypervisorError) {
+        try writeScalar(value, atIPA: ipa)
+    }
+
+    public func writeUInt64(_ value: UInt64, atIPA ipa: UInt64) throws(HypervisorError) {
+        try writeScalar(value, atIPA: ipa)
+    }
+
+    func checkedOffset(ipa: UInt64, count: Int) throws(HypervisorError) -> Int {
         guard count >= 0, count <= size, ipa >= baseIPA, ipa - baseIPA <= UInt64(size - count) else {
             throw .memoryOutOfBounds(ipa: ipa, count: count)
         }
