@@ -5,10 +5,12 @@ import KestrelCore
 @main
 struct KestrelCLI {
     private static let bytesPerMiB = 1024 * 1024
-    private static let usage = "Usage: kestrel --kernel <path> [--ram-mb <mb>] [--cpus <count>] [--verbose]\n"
+    private static let usage = "Usage: kestrel --kernel <path> [--ram-mb <mb>] [--cpus <count>] [--drive <path> [--drive-readonly]] [--verbose]\n"
         + "  --ram-mb <mb>  Guest RAM in MiB (default 64)\n"
         + "  --cpus <count> Number of vCPUs, 1 through 8 (default 1)\n"
-        + "  --verbose      Show image format, entry point, DTB IPA, and vCPU count\n"
+        + "  --drive <path> Attach a raw disk image as a VirtIO block device\n"
+        + "  --drive-readonly  Open the drive read-only (default read/write)\n"
+        + "  --verbose      Show image format, entry point, DTB IPA, vCPU count, and drive mode\n"
         + "  --help         Show this help"
 
     static func main() {
@@ -17,6 +19,8 @@ struct KestrelCLI {
             var kernelPath: String?
             var ramSize = 64 * bytesPerMiB
             var cpuCount = 1
+            var drivePath: String?
+            var driveReadOnly = false
             var verbose = false
             while let flag = arguments.popFirst() {
                 switch flag {
@@ -37,6 +41,10 @@ struct KestrelCLI {
                         throw CLIError.invalidCPUCount(value)
                     }
                     cpuCount = count
+                case "--drive":
+                    drivePath = try takeValue(for: flag, from: &arguments)
+                case "--drive-readonly":
+                    driveReadOnly = true
                 case "--verbose":
                     verbose = true
                 default:
@@ -45,13 +53,16 @@ struct KestrelCLI {
             }
             guard let kernelPath else { throw CLIError.missingKernel }
 
+            guard drivePath != nil || !driveReadOnly else { throw CLIError.missingDrive }
+            let storage = try drivePath.map { try FileBlockStorage(path: $0, readOnly: driveReadOnly) }
             let image = try Data(contentsOf: URL(fileURLWithPath: kernelPath))
-            let vm = try VirtualMachine(ramSize: ramSize, cpuCount: cpuCount)
+            let vm = try VirtualMachine(ramSize: ramSize, cpuCount: cpuCount, blockStorage: storage)
             let loaded = try vm.loadKernel(image)
             if verbose {
                 let entryPoint = String(loaded.entryPoint, radix: 16)
                 let dtbIPA = String(vm.dtbIPA, radix: 16)
-                let diagnostic = "kestrel: format=\(loaded.format.rawValue) entry=0x\(entryPoint) dtb=0x\(dtbIPA) cpus=\(cpuCount)\n"
+                let drive = drivePath.map { " drive=\($0) (\(driveReadOnly ? "ro" : "rw"))" } ?? ""
+                let diagnostic = "kestrel: format=\(loaded.format.rawValue) entry=0x\(entryPoint) dtb=0x\(dtbIPA) cpus=\(cpuCount)\(drive)\n"
                 try? FileHandle.standardError.write(contentsOf: Data(diagnostic.utf8))
             }
             switch try vm.run() {
@@ -78,6 +89,7 @@ struct KestrelCLI {
 
     private enum CLIError: Error, CustomStringConvertible {
         case missingKernel
+        case missingDrive
         case missingValue(String)
         case invalidCPUCount(String)
         case invalidRAM(String)
@@ -86,6 +98,7 @@ struct KestrelCLI {
 
         var description: String {
             switch self {
+            case .missingDrive: "--drive-readonly requires --drive <path>"
             case .missingKernel: "Pass --kernel <path> to load an ELF64 or raw ARM64 image"
             case let .missingValue(flag): "\(flag) requires a value"
             case let .invalidCPUCount(value): "Invalid vCPU count \(value), expected 1 through 8"
