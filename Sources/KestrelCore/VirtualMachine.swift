@@ -6,6 +6,8 @@ public final class VirtualMachine: PSCIHandler, @unchecked Sendable {
 
     private var memory: GuestMemory!
     private let vcpus: [VirtualCPU]
+    private let hasVirtIOBlock: Bool
+    public let virtioBlock: VirtIOBlockDevice
     public let gic: GICv2
     private let mmio = MMIODispatcher()
     private let condition = NSCondition()
@@ -20,14 +22,15 @@ public final class VirtualMachine: PSCIHandler, @unchecked Sendable {
     }
 
     public convenience init(
-        ramSizeBytes: Int, cpuCount: Int = 1, uartSink: (@Sendable (UInt8) -> Void)? = nil
+        ramSizeBytes: Int, cpuCount: Int = 1,
+        blockStorage: (any BlockStorage)? = nil, uartSink: (@Sendable (UInt8) -> Void)? = nil
     ) throws(HypervisorError) {
-        try self.init(ramSize: ramSizeBytes, cpuCount: cpuCount, uartSink: uartSink)
+        try self.init(ramSize: ramSizeBytes, cpuCount: cpuCount, blockStorage: blockStorage, uartSink: uartSink)
     }
 
     public init(
         ramSize: Int = 64 * 1024 * 1024, cpuCount: Int = 1,
-        uartSink: (@Sendable (UInt8) -> Void)? = nil
+        blockStorage: (any BlockStorage)? = nil, uartSink: (@Sendable (UInt8) -> Void)? = nil
     ) throws(HypervisorError) {
         guard (1...8).contains(cpuCount) else {
             throw .framework(code: hv_return_t(HV_BAD_ARGUMENT), context: "cpuCount must be in 1...8")
@@ -39,11 +42,18 @@ public final class VirtualMachine: PSCIHandler, @unchecked Sendable {
         vcpus = (0..<cpuCount).map(VirtualCPU.init(cpuIndex:))
         try hvCheck(hv_vm_create(nil), context: "hv_vm_create")
         do {
-            memory = try GuestMemory(size: ramSize)
+            let ram = try GuestMemory(size: ramSize)
+            memory = ram
+            virtioBlock = VirtIOBlockDevice(memory: ram, storage: blockStorage)
+            hasVirtIOBlock = blockStorage != nil
         } catch {
             _ = hv_vm_destroy()
             throw error
         }
+        virtioBlock.onInterrupt = { [gic] in
+            gic.setPending(intID: VirtIOBlockDevice.defaultIRQIntID, onCPU: 0)
+        }
+        mmio.register(virtioBlock)
         mmio.register(SerialPort(uart: PL011UART(sink: uartSink)))
         mmio.register(gic.distributorDevice)
         mmio.register(gic.cpuInterfaceDevice)
@@ -55,6 +65,7 @@ public final class VirtualMachine: PSCIHandler, @unchecked Sendable {
 
     deinit {
         if memory != nil {
+            virtioBlock.detachMemory()
             memory = nil
             _ = hv_vm_destroy()
         }
@@ -80,7 +91,8 @@ public final class VirtualMachine: PSCIHandler, @unchecked Sendable {
         defer { condition.unlock() }
         guard !running else { throw .framework(code: hv_return_t(HV_BUSY), context: "run") }
         let dtb = DeviceTreeBuilder.buildVirtDTB(
-            ramBase: memory.baseIPA, ramSize: UInt64(memory.size), cpuCount: vcpus.count
+            ramBase: memory.baseIPA, ramSize: UInt64(memory.size), cpuCount: vcpus.count,
+            hasVirtIOBlock: hasVirtIOBlock
         )
         try memory.write(data: dtb, atIPA: dtbIPA)
         running = true
