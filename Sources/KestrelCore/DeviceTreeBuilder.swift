@@ -60,22 +60,41 @@ public enum DeviceTreeBuilder {
         tree.property("interrupts", [1, 13, 0xf08, 1, 14, 0xf08, 1, 11, 0xf08, 1, 10, 0xf08])
         tree.endNode()
 
+        let apbClock: UInt32 = 2
+        tree.beginNode("apb-pclk")
+        tree.property("compatible", "fixed-clock")
+        tree.property("#clock-cells", [0])
+        tree.property("clock-frequency", [24_000_000])
+        tree.property("phandle", [apbClock])
+        tree.endNode()
+
         tree.beginNode(uartNode)
-        tree.property("interrupts", [0, 1, 4])
+        tree.property("interrupts", [0, PL011UART.defaultIRQIntID - 32, 4])
         tree.property("compatible", "arm,pl011\0arm,primecell")
         tree.property("reg", cells(uartBase) + cells(uartSize))
+        tree.property("clocks", [apbClock, apbClock])
         tree.property("clock-names", "uartclk\0apb_pclk")
         tree.endNode()
 
+        let rtcBase = PL031RTC.defaultBaseAddress
+        tree.beginNode("pl031@\(String(rtcBase, radix: 16))")
+        tree.property("compatible", "arm,pl031\0arm,primecell")
+        tree.property("reg", cells(rtcBase) + cells(PL031RTC.defaultSize))
+        tree.property("interrupts", [0, PL031RTC.defaultIRQIntID - 32, 4])
+        tree.property("clocks", [apbClock])
+        tree.property("clock-names", "apb_pclk")
+        tree.endNode()
+
         if hasVirtIOBlock {
-            let base = VirtIOBlockDevice.defaultBaseAddress
-            tree.beginNode("virtio_mmio@\(String(base, radix: 16))")
-            tree.property("compatible", "virtio,mmio")
-            tree.property("reg", cells(base) + cells(VirtIOBlockDevice.defaultSize))
-            tree.property("interrupts", [0, VirtIOBlockDevice.defaultIRQIntID - 32, 1])
-            tree.property("dma-coherent", [])
-            tree.endNode()
+            addVirtIONode(
+                to: &tree, base: VirtIOBlockDevice.defaultBaseAddress,
+                size: VirtIOBlockDevice.defaultSize, intID: VirtIOBlockDevice.defaultIRQIntID
+            )
         }
+        addVirtIONode(
+            to: &tree, base: VirtIORNGDevice.defaultBaseAddress,
+            size: VirtIORNGDevice.defaultSize, intID: VirtIORNGDevice.defaultIRQIntID
+        )
 
         tree.beginNode("psci")
         tree.property("compatible", "arm,psci-1.0\0arm,psci-0.2")
@@ -109,6 +128,15 @@ public enum DeviceTreeBuilder {
         blob.append(tree.bytes)
         blob.append(tree.strings)
         return blob
+    }
+
+    private static func addVirtIONode(to tree: inout Structure, base: UInt64, size: UInt64, intID: UInt32) {
+        tree.beginNode("virtio_mmio@\(String(base, radix: 16))")
+        tree.property("compatible", "virtio,mmio")
+        tree.property("reg", cells(base) + cells(size))
+        tree.property("interrupts", [0, intID - 32, 1])
+        tree.property("dma-coherent", [])
+        tree.endNode()
     }
 
     private static func cells(_ value: UInt64) -> [UInt32] {
