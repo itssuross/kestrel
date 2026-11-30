@@ -3,11 +3,19 @@ import Foundation
 public enum KernelFormat: String, Sendable {
     case elf64
     case rawBinary
+    case linuxImage
 }
 
 public struct LoadedKernelImage: Sendable {
     public let entryPoint: UInt64
     public let format: KernelFormat
+    public let endIPA: UInt64
+
+    public init(entryPoint: UInt64, format: KernelFormat, endIPA: UInt64 = 0) {
+        self.entryPoint = entryPoint
+        self.format = format
+        self.endIPA = endIPA
+    }
 }
 
 public enum ELF64Loader {
@@ -40,24 +48,28 @@ public enum ELF64Loader {
                 baseIPA: memory.baseIPA, upperBoundIPA: upperBoundIPA
             )
             try memory.write(data: image, atIPA: rawLoadIPA)
-            return LoadedKernelImage(entryPoint: rawLoadIPA, format: .rawBinary)
+            return LoadedKernelImage(
+                entryPoint: rawLoadIPA, format: .rawBinary, endIPA: rawLoadIPA + UInt64(image.count)
+            )
         }
 
         let (entryPoint, segments) = try image.withUnsafeBytes {
             try parse($0, baseIPA: memory.baseIPA, upperBoundIPA: upperBoundIPA)
         }
+        var endIPA: UInt64 = 0
         for segment in segments {
             if !segment.fileRange.isEmpty {
                 let start = image.startIndex + segment.fileRange.lowerBound
                 let end = image.startIndex + segment.fileRange.upperBound
                 try memory.write(data: image[start..<end], atIPA: segment.ipa)
             }
+            let zeroIPA = segment.ipa + UInt64(segment.fileRange.count)
             if segment.zeroCount > 0 {
-                let zeroIPA = segment.ipa + UInt64(segment.fileRange.count)
                 try memory.zeroBytes(atIPA: zeroIPA, count: segment.zeroCount)
             }
+            endIPA = max(endIPA, zeroIPA + UInt64(segment.zeroCount))
         }
-        return LoadedKernelImage(entryPoint: entryPoint, format: .elf64)
+        return LoadedKernelImage(entryPoint: entryPoint, format: .elf64, endIPA: endIPA)
     }
 
     private static func parse(
