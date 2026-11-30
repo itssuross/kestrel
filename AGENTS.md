@@ -1,7 +1,8 @@
 # Kestrel
 
 Kestrel (`itssuross/kestrel`) is a native macOS 26+ hypervisor for Apple Silicon
-(ARM64). Use Swift 6, Apple's Hypervisor.framework, Foundation, and Darwin.
+(ARM64). Use Swift 6, Apple's Hypervisor.framework and vmnet.framework,
+Foundation, and Darwin.
 Keep `dependencies: []` in Package.swift. Tests use XCTest.
 
 ## Build and test
@@ -12,7 +13,9 @@ generated XCTest bundle (`.build/debug/KestrelPackageTests.xctest` or
 `.build/debug/KestrelTests.xctest`) with `Kestrel.entitlements`.
 It supplies a signed local XCTest runner to the boot test through
 `swift test --skip-build`. Never run bare `swift test` without signing.
-Require zero compiler warnings.
+Require zero compiler warnings. Keep restricted entitlements, including
+`com.apple.vm.networking`, out of `Kestrel.entitlements` so ad-hoc signed
+binaries launch.
 
 ## Guest physical memory map
 
@@ -27,6 +30,7 @@ The layout follows QEMU `virt` for GICv2, UART0, and RAM.
 | `0x0a00_0000` | VirtIO-MMIO v2 block slot 0, size `0x1000`, SPI 16 (INTID 48) |
 | `0x0a00_1000` | VirtIORNGDevice, size `0x1000`, SPI 17 (INTID 49) |
 | `0x0a00_2000`–`0x0a00_8000` | Block slots 1–7, stride and size `0x1000`, SPIs 18–24 (INTIDs 50–56) |
+| `0x0a00_9000` | VirtIONetDevice, size `0x1000`, SPI 25 (INTID 57) |
 | `0x4000_0000` | Guest RAM base, mapped with `HV_MEMORY_READ \| HV_MEMORY_WRITE \| HV_MEMORY_EXEC` |
 | `0x4008_0000` | Default raw kernel load address and entry point |
 | Below the reserved stacks | Optional initrd, starting on a 4 KiB boundary |
@@ -73,8 +77,13 @@ A flush synchronizes its backing store. The FDT exposes one `virtio,mmio` node
 per attached drive and always exposes the RNG node. VirtIO used-ring
 interrupts target CPU 0 by default.
 
-VirtIO-Blk and VirtIO-RNG share the `VirtQueue` split-ring engine. Both
-advertise `VIRTIO_F_INDIRECT_DESC` (bit 28) for indirect descriptor tables.
+`VirtIONetDevice` uses RX queue 0 and TX queue 1 with 12-byte
+`virtio_net_hdr_v1` headers. The FDT exposes the Ethernet node when a
+`NetworkBackend` is attached. `--net user` uses vmnet shared NAT and requires
+host vmnet access. `--net loopback` reflects frames in memory.
+
+VirtIO-Blk, VirtIO-RNG, and VirtIO-Net share the `VirtQueue` split-ring engine
+and advertise `VIRTIO_F_INDIRECT_DESC` (bit 28) for indirect descriptor tables.
 
 ## vCPU traps
 
