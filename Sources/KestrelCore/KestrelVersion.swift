@@ -1,7 +1,7 @@
 import Hypervisor
 
 public enum KestrelVersion: Sendable {
-    public static let current = "0.13.0"
+    public static let current = "1.0.0"
 
     public static func isEL2Supported() -> Bool {
         var supported = false
