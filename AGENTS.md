@@ -24,8 +24,9 @@ The layout follows QEMU `virt` for GICv2, UART0, and RAM.
 | `0x0801_0000` | GICv2 CPU interface, size `0x10000` |
 | `0x0900_0000` | PL011UART RX/TX, size `0x1000`, RX SPI 1 (INTID 33) |
 | `0x0901_0000` | PL031RTC, size `0x1000`, SPI 2 reserved (INTID 34) |
-| `0x0a00_0000` | VirtIO-MMIO v2 block transport, size `0x1000`, SPI 16 (INTID 48) |
+| `0x0a00_0000` | VirtIO-MMIO v2 block slot 0, size `0x1000`, SPI 16 (INTID 48) |
 | `0x0a00_1000` | VirtIORNGDevice, size `0x1000`, SPI 17 (INTID 49) |
+| `0x0a00_2000`–`0x0a00_8000` | Block slots 1–7, stride and size `0x1000`, SPIs 18–24 (INTIDs 50–56) |
 | `0x4000_0000` | Guest RAM base, mapped with `HV_MEMORY_READ \| HV_MEMORY_WRITE \| HV_MEMORY_EXEC` |
 | `0x4008_0000` | Default raw kernel load address and entry point |
 | Below the reserved stacks | Optional initrd, starting on a 4 KiB boundary |
@@ -65,13 +66,15 @@ requests a virtual timer unmask on the owning thread before its next run.
 
 `PL011UART` buffers up to 4096 RX bytes. Pending unmasked RX raises SPI 1.
 `PL031RTC` exposes Unix time in seconds with a guest-adjustable offset.
-`VirtIORNGDevice` fills writable buffers on a split virtqueue of up to 64
-descriptors. Used-ring completions raise SPI 17, targeted to CPU 0 by default.
+`VirtIORNGDevice` fills writable buffers with entropy on a queue of up to 64
+descriptors. VirtIO-Blk supports up to eight drives in attachment order.
+Each drive has a queue of up to 256 descriptors and uses 512-byte sectors.
+A flush synchronizes its backing store. The FDT exposes one `virtio,mmio` node
+per attached drive and always exposes the RNG node. VirtIO used-ring
+interrupts target CPU 0 by default.
 
-With block storage attached, the FDT exposes `/virtio_mmio@a000000`.
-Queue 0 uses a split virtqueue of up to 256 descriptors. Read and write
-requests use 512-byte sectors. A flush synchronizes the backing store.
-Used-ring completions raise SPI 16, targeted to CPU 0 by default.
+VirtIO-Blk and VirtIO-RNG share the `VirtQueue` split-ring engine. Both
+advertise `VIRTIO_F_INDIRECT_DESC` (bit 28) for indirect descriptor tables.
 
 ## vCPU traps
 
