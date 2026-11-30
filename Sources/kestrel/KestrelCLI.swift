@@ -5,7 +5,11 @@ import KestrelCore
 @main
 struct KestrelCLI {
     private static let bytesPerMiB = 1024 * 1024
-    private static let usage = "Usage: kestrel --kernel <path> [--initrd <path>] [--append <cmdline>] [--ram-mb <mb>] [--cpus <count>] [--drive <path[:ro|:rw]>]... [--drive-readonly] [--net <none|user|loopback>] [--mac <xx:xx:xx:xx:xx:xx>] [--gdb <port> [--freeze]] [--no-stdin] [--verbose]\n"
+    private static let usage = "Usage: kestrel [--kernel <path>] [--bios <path> [--nvram <path>]] [--initrd <path>] [--append <cmdline>] [--ram-mb <mb>] [--cpus <count>] [--drive <path[:ro|:rw]>]... [--drive-readonly] [--net <none|user|loopback>] [--mac <xx:xx:xx:xx:xx:xx>] [--gdb <port> [--freeze]] [--no-stdin] [--verbose]\n"
+        + "Specify at least one of --kernel or --bios.\n"
+        + "  --kernel <path> Load an ELF64, Linux Image, or raw ARM64 kernel\n"
+        + "  --bios <path>  Boot an ARM64 firmware image from flash bank 0\n"
+        + "  --nvram <path> Persist flash bank 1 in a 64 MiB file (requires --bios)\n"
         + "  --initrd <path> Load an initial ramdisk into guest RAM\n"
         + "  --append <cmdline> Pass a command line to the kernel (quote it as one argument)\n"
         + "  --ram-mb <mb>  Guest RAM in MiB (default 64)\n"
@@ -17,14 +21,16 @@ struct KestrelCLI {
         + "  --gdb <port>   Listen for GDB or LLDB on 127.0.0.1 (ports 1 through 65535)\n"
         + "  --freeze       Pause at guest entry until the debugger resumes (requires --gdb)\n"
         + "  --no-stdin     Disable serial input forwarding\n"
-        + "  --verbose      Show image format, entry point, DTB IPA, vCPUs, drives, networking, initrd, and bootargs\n"
+        + "  --verbose      Show image format, entry point, DTB IPA, vCPUs, firmware, NVRAM, drives, networking, initrd, and bootargs\n"
         + "  --help         Show this help\n"
-        + "Press Ctrl-A then x to exit when stdin is a terminal."
+        + "When stdin is a terminal, press Ctrl-A then p to signal the guest power button, or Ctrl-A then x to exit."
 
     static func main() {
         do {
             var arguments = CommandLine.arguments.dropFirst()
             var kernelPath: String?
+            var biosPath: String?
+            var nvramPath: String?
             var initrdPath: String?
             var appendArgs: String?
             var ramSize = 64 * bytesPerMiB
@@ -44,6 +50,10 @@ struct KestrelCLI {
                     return
                 case "--kernel":
                     kernelPath = try takeValue(for: flag, from: &arguments)
+                case "--bios":
+                    biosPath = try takeValue(for: flag, from: &arguments)
+                case "--nvram":
+                    nvramPath = try takeValue(for: flag, from: &arguments)
                 case "--initrd":
                     initrdPath = try takeValue(for: flag, from: &arguments)
                 case "--append":
@@ -87,13 +97,23 @@ struct KestrelCLI {
                     throw CLIError.unknownArgument(flag)
                 }
             }
-            guard let kernelPath else { throw CLIError.missingKernel }
+            guard kernelPath != nil || biosPath != nil else { throw CLIError.missingBootImage }
+            guard biosPath != nil || nvramPath == nil else { throw CLIError.missingBIOS }
+            let biosURL = biosPath.map { URL(fileURLWithPath: $0) }
+            if let biosURL, let nvramPath {
+                let nvramURL = URL(fileURLWithPath: nvramPath)
+                guard biosURL.standardizedFileURL.resolvingSymlinksInPath() !=
+                    nvramURL.standardizedFileURL.resolvingSymlinksInPath() else {
+                    throw CLIError.sharedFlashPath
+                }
+            }
 
             guard !driveArguments.isEmpty || !driveReadOnly else { throw CLIError.missingDrive }
             guard gdbPort != nil || !freeze else { throw CLIError.missingGDBPort }
             let drives = try driveArguments.map { try parseDrive($0, defaultReadOnly: driveReadOnly) }
             let storages = try drives.map { try FileBlockStorage(path: $0.path, readOnly: $0.readOnly) }
-            let image = try Data(contentsOf: URL(fileURLWithPath: kernelPath))
+            let image = try kernelPath.map { try Data(contentsOf: URL(fileURLWithPath: $0)) }
+            let biosData = try biosURL.map { try Data(contentsOf: $0) }
             let networkBackend: (any NetworkBackend)? = switch networkMode {
             case .none: nil
             case .user: VMNetNetworkBackend(macAddress: mac)
@@ -102,15 +122,23 @@ struct KestrelCLI {
             let vm = try VirtualMachine(
                 ramSizeBytes: ramSize, cpuCount: cpuCount, blockStorages: storages, networkBackend: networkBackend
             )
-            let loaded = try vm.loadKernel(image)
+            if let biosData {
+                try vm.loadFirmware(biosData, nvramPath: nvramPath)
+            }
+            let loaded = try image.map { try vm.loadKernel($0) }
             if let initrdPath {
                 let initrdData = try Data(contentsOf: URL(fileURLWithPath: initrdPath))
                 _ = try vm.loadInitrd(initrdData)
             }
             vm.bootargs = appendArgs
             if verbose {
-                let entryPoint = String(loaded.entryPoint, radix: 16)
+                let format = loaded?.format.rawValue ?? "firmware"
+                let kernelEntry = biosURL == nil ? loaded?.entryPoint : nil
+                let entry = kernelEntry ?? PFlashDevice.bank0BaseIPA
+                let entryPoint = String(entry, radix: 16)
                 let dtbIPA = String(vm.dtbIPA, radix: 16)
+                let bios = biosPath.map { " bios=\($0)" } ?? ""
+                let nvram = nvramPath.map { " nvram=\($0)" } ?? ""
                 let driveDetails = drives.enumerated().map { index, drive in
                     " drive[\(index)]=\(drive.path) (\(drive.readOnly ? "ro" : "rw"))"
                 }.joined()
@@ -118,7 +146,7 @@ struct KestrelCLI {
                     " initrd=0x\(String($0.lowerBound, radix: 16))..<0x\(String($0.upperBound, radix: 16))"
                 } ?? ""
                 let bootargs = appendArgs.map { " bootargs=\($0.debugDescription)" } ?? ""
-                let diagnostic = "kestrel: format=\(loaded.format.rawValue) entry=0x\(entryPoint) dtb=0x\(dtbIPA) cpus=\(cpuCount) net=\(networkMode.rawValue) mac=\(mac)\(driveDetails)\(initrd)\(bootargs)\n"
+                let diagnostic = "kestrel: format=\(format) entry=0x\(entryPoint) dtb=0x\(dtbIPA) cpus=\(cpuCount) net=\(networkMode.rawValue) mac=\(mac)\(bios)\(nvram)\(driveDetails)\(initrd)\(bootargs)\n"
                 try? FileHandle.standardError.write(contentsOf: Data(diagnostic.utf8))
             }
             if let gdbPort {
@@ -141,7 +169,9 @@ struct KestrelCLI {
     }
 
     private static func run(_ vm: VirtualMachine, forwardStdin: Bool) throws -> VMExitStatus {
-        let input = forwardStdin ? try TerminalInputBridge(uart: vm.uart, onEscapeExit: vm.requestShutdown) : nil
+        let input = forwardStdin ? try TerminalInputBridge(
+            uart: vm.uart, onEscapeExit: vm.requestShutdown, onPowerButton: vm.pressPowerButton
+        ) : nil
         defer { input?.stop() }
         return try vm.run()
     }
@@ -171,7 +201,9 @@ struct KestrelCLI {
     }
 
     private enum CLIError: Error, CustomStringConvertible {
-        case missingKernel
+        case missingBootImage
+        case missingBIOS
+        case sharedFlashPath
         case missingDrive
         case tooManyDrives
         case missingGDBPort
@@ -189,7 +221,9 @@ struct KestrelCLI {
             case .missingDrive: "--drive-readonly requires --drive <path[:ro|:rw]>"
             case .tooManyDrives: "--drive supports at most \(VirtualMachine.maxBlockDevices) disks"
             case .missingGDBPort: "--freeze requires --gdb <port>"
-            case .missingKernel: "Pass --kernel <path> to load an ELF64, Linux Image, or raw ARM64 kernel"
+            case .missingBootImage: "Pass at least one of --kernel <path> or --bios <path>"
+            case .missingBIOS: "--nvram requires --bios <path>"
+            case .sharedFlashPath: "--bios and --nvram require separate paths"
             case let .missingValue(flag): "\(flag) requires a value"
             case let .invalidCPUCount(value): "Invalid vCPU count \(value), expected 1 through 8"
             case let .invalidRAM(value): "Invalid guest RAM size \(value) MiB"
