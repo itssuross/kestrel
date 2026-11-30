@@ -5,17 +5,19 @@ import KestrelCore
 @main
 struct KestrelCLI {
     private static let bytesPerMiB = 1024 * 1024
-    private static let usage = "Usage: kestrel --kernel <path> [--initrd <path>] [--append <cmdline>] [--ram-mb <mb>] [--cpus <count>] [--drive <path[:ro|:rw]>]... [--drive-readonly] [--gdb <port> [--freeze]] [--no-stdin] [--verbose]\n"
+    private static let usage = "Usage: kestrel --kernel <path> [--initrd <path>] [--append <cmdline>] [--ram-mb <mb>] [--cpus <count>] [--drive <path[:ro|:rw]>]... [--drive-readonly] [--net <none|user|loopback>] [--mac <xx:xx:xx:xx:xx:xx>] [--gdb <port> [--freeze]] [--no-stdin] [--verbose]\n"
         + "  --initrd <path> Load an initial ramdisk into guest RAM\n"
         + "  --append <cmdline> Pass a command line to the kernel (quote it as one argument)\n"
         + "  --ram-mb <mb>  Guest RAM in MiB (default 64)\n"
         + "  --cpus <count> Number of vCPUs, 1 through 8 (default 1)\n"
         + "  --drive <path[:ro|:rw]> Attach a raw VirtIO disk image (repeat up to 8 times)\n"
         + "  --drive-readonly  Default unsuffixed drives to read-only (otherwise read/write)\n"
+        + "  --net <mode>   Network backend (none, user for vmnet shared NAT, or loopback, default none)\n"
+        + "  --mac <xx:xx:xx:xx:xx:xx>  Guest Ethernet MAC address (default 52:54:00:4B:53:01)\n"
         + "  --gdb <port>   Listen for GDB or LLDB on 127.0.0.1 (ports 1 through 65535)\n"
         + "  --freeze       Pause at guest entry until the debugger resumes (requires --gdb)\n"
         + "  --no-stdin     Disable serial input forwarding\n"
-        + "  --verbose      Show image format, entry point, DTB IPA, vCPUs, drives, initrd, and bootargs\n"
+        + "  --verbose      Show image format, entry point, DTB IPA, vCPUs, drives, networking, initrd, and bootargs\n"
         + "  --help         Show this help\n"
         + "Press Ctrl-A then x to exit when stdin is a terminal."
 
@@ -29,6 +31,8 @@ struct KestrelCLI {
             var cpuCount = 1
             var driveArguments: [String] = []
             var driveReadOnly = false
+            var networkMode = NetworkMode.none
+            var mac = MACAddress.defaultGuest
             var gdbPort: UInt16?
             var freeze = false
             var noStdin = false
@@ -61,6 +65,14 @@ struct KestrelCLI {
                     driveArguments.append(try takeValue(for: flag, from: &arguments))
                 case "--drive-readonly":
                     driveReadOnly = true
+                case "--net":
+                    let value = try takeValue(for: flag, from: &arguments)
+                    guard let mode = NetworkMode(rawValue: value) else { throw CLIError.invalidNetworkMode(value) }
+                    networkMode = mode
+                case "--mac":
+                    let value = try takeValue(for: flag, from: &arguments)
+                    guard let address = MACAddress(parsing: value) else { throw CLIError.invalidMAC(value) }
+                    mac = address
                 case "--gdb":
                     let value = try takeValue(for: flag, from: &arguments)
                     guard let port = UInt16(value), port > 0 else { throw CLIError.invalidGDBPort(value) }
@@ -82,7 +94,14 @@ struct KestrelCLI {
             let drives = try driveArguments.map { try parseDrive($0, defaultReadOnly: driveReadOnly) }
             let storages = try drives.map { try FileBlockStorage(path: $0.path, readOnly: $0.readOnly) }
             let image = try Data(contentsOf: URL(fileURLWithPath: kernelPath))
-            let vm = try VirtualMachine(ramSizeBytes: ramSize, cpuCount: cpuCount, blockStorages: storages)
+            let networkBackend: (any NetworkBackend)? = switch networkMode {
+            case .none: nil
+            case .user: VMNetNetworkBackend(macAddress: mac)
+            case .loopback: LoopbackNetworkBackend(macAddress: mac)
+            }
+            let vm = try VirtualMachine(
+                ramSizeBytes: ramSize, cpuCount: cpuCount, blockStorages: storages, networkBackend: networkBackend
+            )
             let loaded = try vm.loadKernel(image)
             if let initrdPath {
                 let initrdData = try Data(contentsOf: URL(fileURLWithPath: initrdPath))
@@ -99,7 +118,7 @@ struct KestrelCLI {
                     " initrd=0x\(String($0.lowerBound, radix: 16))..<0x\(String($0.upperBound, radix: 16))"
                 } ?? ""
                 let bootargs = appendArgs.map { " bootargs=\($0.debugDescription)" } ?? ""
-                let diagnostic = "kestrel: format=\(loaded.format.rawValue) entry=0x\(entryPoint) dtb=0x\(dtbIPA) cpus=\(cpuCount)\(driveDetails)\(initrd)\(bootargs)\n"
+                let diagnostic = "kestrel: format=\(loaded.format.rawValue) entry=0x\(entryPoint) dtb=0x\(dtbIPA) cpus=\(cpuCount) net=\(networkMode.rawValue) mac=\(mac)\(driveDetails)\(initrd)\(bootargs)\n"
                 try? FileHandle.standardError.write(contentsOf: Data(diagnostic.utf8))
             }
             if let gdbPort {
@@ -147,6 +166,10 @@ struct KestrelCLI {
         return value
     }
 
+    private enum NetworkMode: String {
+        case none, user, loopback
+    }
+
     private enum CLIError: Error, CustomStringConvertible {
         case missingKernel
         case missingDrive
@@ -156,6 +179,8 @@ struct KestrelCLI {
         case invalidCPUCount(String)
         case invalidRAM(String)
         case invalidGDBPort(String)
+        case invalidNetworkMode(String)
+        case invalidMAC(String)
         case unknownArgument(String)
         case canceled
 
@@ -169,6 +194,8 @@ struct KestrelCLI {
             case let .invalidCPUCount(value): "Invalid vCPU count \(value), expected 1 through 8"
             case let .invalidRAM(value): "Invalid guest RAM size \(value) MiB"
             case let .invalidGDBPort(value): "Invalid GDB port \(value), expected 1 through 65535"
+            case let .invalidNetworkMode(value): "Invalid network mode \(value), expected none, user, or loopback"
+            case let .invalidMAC(value): "Invalid MAC address \(value), expected xx:xx:xx:xx:xx:xx"
             case let .unknownArgument(flag): "Unknown argument \(flag)"
             case .canceled: "Guest execution was canceled"
             }
