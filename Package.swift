@@ -1,10 +1,10 @@
-// swift-tools-version: 6.0
+// swift-tools-version: 6.2
 
 import PackageDescription
 
 let package = Package(
     name: "Kestrel",
-    platforms: [.macOS("26.0")],
+    platforms: [.macOS(.v26)],
     products: [
         .library(name: "KestrelCore", targets: ["KestrelCore"]),
         .executable(name: "kestrel", targets: ["kestrel"]),
@@ -26,5 +26,6 @@ let package = Package(
             dependencies: ["KestrelCore"],
             linkerSettings: [.linkedFramework("Hypervisor"), .linkedFramework("vmnet")]
         ),
-    ]
+    ],
+    swiftLanguageModes: [.v6]
 )
