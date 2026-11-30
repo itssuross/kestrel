@@ -37,7 +37,11 @@ public final class VirtualCPU: @unchecked Sendable {
 
     public func executeOnCurrentThread(
         entryPC: UInt64, stackPointer: UInt64, x0: UInt64, mmio: MMIODispatcher,
-        gic: GICv2, psciHandler: any PSCIHandler, debugController: DebugController? = nil, shouldStop: () -> Bool
+        gic: GICv2, psciHandler: any PSCIHandler, debugController: DebugController? = nil,
+        useHardwareGICv3: Bool = false, el2Enabled: Bool = false,
+        onVCPUCreated: (@Sendable () -> Void)? = nil,
+        waitForBootTarget: (@Sendable () -> (entryPC: UInt64, x0: UInt64)?)? = nil,
+        shouldStop: () -> Bool
     ) throws(HypervisorError) -> VMExitStatus {
         var handle: hv_vcpu_t = 0
         var exitPtr: UnsafeMutablePointer<hv_vcpu_exit_t>?
@@ -52,7 +56,17 @@ public final class VirtualCPU: @unchecked Sendable {
             activeHandle = handle
         }
         let state = Execution(vcpu: handle)
-        try state.configureBootState(entryPC: entryPC, stackPointer: stackPointer, x0: x0, cpuIndex: cpuIndex)
+        try hvCheck(hv_vcpu_set_sys_reg(handle, HV_SYS_REG_MPIDR_EL1, 0x8000_0000 | UInt64(cpuIndex)),
+                    context: "hv_vcpu_set_sys_reg(MPIDR_EL1)")
+        onVCPUCreated?()
+        var target = (entryPC: entryPC, x0: x0)
+        if let waitForBootTarget {
+            guard let boot = waitForBootTarget() else { return .canceled }
+            target = boot
+        }
+        guard !shouldStop() else { return .canceled }
+        try state.configureBootState(entryPC: target.entryPC, stackPointer: stackPointer, x0: target.x0,
+                                     el2Enabled: el2Enabled)
         try hvCheck(hv_vcpu_set_trap_debug_exceptions(handle, true), context: "hv_vcpu_set_trap_debug_exceptions")
         debugController?.registerVCPU(
             cpuIndex: cpuIndex,
@@ -68,21 +82,28 @@ public final class VirtualCPU: @unchecked Sendable {
                 guard !shouldStop() else { break }
                 try state.setSingleStep(shouldSingleStep)
             }
-            let unmask = lock.withLock {
-                defer { needsVTimerUnmask = false }
-                return needsVTimerUnmask
+            if !useHardwareGICv3 {
+                let unmask = lock.withLock {
+                    defer { needsVTimerUnmask = false }
+                    return needsVTimerUnmask
+                }
+                if unmask {
+                    try hvCheck(hv_vcpu_set_vtimer_mask(handle, false), context: "hv_vcpu_set_vtimer_mask")
+                }
+                try hvCheck(hv_vcpu_set_pending_interrupt(handle, HV_INTERRUPT_TYPE_IRQ, gic.hasPendingIRQ(onCPU: cpuIndex)),
+                            context: "hv_vcpu_set_pending_interrupt")
             }
-            if unmask {
-                try hvCheck(hv_vcpu_set_vtimer_mask(handle, false), context: "hv_vcpu_set_vtimer_mask")
-            }
-            try hvCheck(hv_vcpu_set_pending_interrupt(handle, HV_INTERRUPT_TYPE_IRQ, gic.hasPendingIRQ(onCPU: cpuIndex)),
-                        context: "hv_vcpu_set_pending_interrupt")
             try hvCheck(hv_vcpu_run(handle), context: "hv_vcpu_run")
             // SAFETY: The owning thread reads the framework's exit record before the next run or destruction.
             let exit = exitPtr.pointee
             switch exit.reason {
             case HV_EXIT_REASON_CANCELED: continue
-            case HV_EXIT_REASON_VTIMER_ACTIVATED: gic.setPending(intID: 27, onCPU: cpuIndex)
+            case HV_EXIT_REASON_VTIMER_ACTIVATED:
+                if useHardwareGICv3 {
+                    try hvCheck(hv_vcpu_set_vtimer_mask(handle, false), context: "hv_vcpu_set_vtimer_mask")
+                } else {
+                    gic.setPending(intID: 27, onCPU: cpuIndex)
+                }
             case HV_EXIT_REASON_EXCEPTION:
                 let ec = (exit.exception.syndrome >> 26) & 0x3f
                 do throws(HypervisorError) {
@@ -93,9 +114,11 @@ public final class VirtualCPU: @unchecked Sendable {
                         try state.advancePC()
                     case 0x01:
                         try state.advancePC()
-                        if !gic.hasPendingIRQ(onCPU: cpuIndex) { usleep(100) }
-                    case 0x16:
-                        if let status = try state.handleHVC(syndrome: exit.exception.syndrome, handler: psciHandler) {
+                        if useHardwareGICv3 || !gic.hasPendingIRQ(onCPU: cpuIndex) { usleep(100) }
+                    case 0x16 where !el2Enabled, 0x17 where el2Enabled:
+                        // SMC exits leave PC at the trapping instruction.
+                        if ec == 0x17 { try state.advancePC() }
+                        if let status = try state.handlePSCI(syndrome: exit.exception.syndrome, handler: psciHandler) {
                             return status
                         }
                     case 0x3C:
@@ -147,30 +170,25 @@ private struct Execution {
     let vcpu: hv_vcpu_t
 
     func configureBootState(
-        entryPC: UInt64,
-        stackPointer: UInt64,
-        x0: UInt64, cpuIndex: Int
+        entryPC: UInt64, stackPointer: UInt64, x0: UInt64, el2Enabled: Bool
     ) throws(HypervisorError) {
-        try hvCheck(hv_vcpu_set_sys_reg(vcpu, HV_SYS_REG_MPIDR_EL1, 0x8000_0000 | UInt64(cpuIndex)),
-                    context: "hv_vcpu_set_sys_reg(MPIDR_EL1)")
-        try setRegister(HV_REG_CPSR, value: 0x3c5)
+        try setRegister(HV_REG_CPSR, value: el2Enabled ? 0x3c9 : 0x3c5)
         try setRegister(HV_REG_PC, value: entryPC)
         try setRegister(HV_REG_X0, value: x0)
         try setRegister(HV_REG_X1, value: 0)
         try setRegister(HV_REG_X2, value: 0)
         try setRegister(HV_REG_X3, value: 0)
-        try hvCheck(
-            hv_vcpu_set_sys_reg(vcpu, HV_SYS_REG_SP_EL1, stackPointer),
-            context: "hv_vcpu_set_sys_reg(SP_EL1)"
-        )
-        try hvCheck(
-            hv_vcpu_set_sys_reg(vcpu, HV_SYS_REG_SCTLR_EL1, 0x00C5_0838),
-            context: "hv_vcpu_set_sys_reg(SCTLR_EL1)"
-        )
-        try hvCheck(
-            hv_vcpu_set_sys_reg(vcpu, HV_SYS_REG_CPACR_EL1, 0x0030_0000),
-            context: "hv_vcpu_set_sys_reg(CPACR_EL1)"
-        )
+        if el2Enabled {
+            try setSystemRegister(HV_SYS_REG_HCR_EL2, value: 0x8000_0000)
+            try setSystemRegister(HV_SYS_REG_SCTLR_EL2, value: 0x30C5_0830)
+            try setSystemRegister(HV_SYS_REG_CPTR_EL2, value: 0x0000_33FF)
+            try setSystemRegister(HV_SYS_REG_CNTHCTL_EL2, value: 0x0000_0003)
+            try setSystemRegister(HV_SYS_REG_SP_EL2, value: stackPointer)
+        } else {
+            try setSystemRegister(HV_SYS_REG_SCTLR_EL1, value: 0x00C5_0838)
+            try setSystemRegister(HV_SYS_REG_CPACR_EL1, value: 0x0030_0000)
+            try setSystemRegister(HV_SYS_REG_SP_EL1, value: stackPointer)
+        }
     }
 
     private func getX(_ index: Int) throws(HypervisorError) -> UInt64 {
@@ -201,10 +219,18 @@ private struct Execution {
         if nextCPSR != cpsr { try setRegister(HV_REG_CPSR, value: nextCPSR) }
     }
 
+    private func stackRegister() throws(HypervisorError) -> hv_sys_reg_t {
+        switch try getRegister(HV_REG_CPSR) & 0xf {
+        case 0x9: HV_SYS_REG_SP_EL2
+        case 0x5: HV_SYS_REG_SP_EL1
+        default: HV_SYS_REG_SP_EL0
+        }
+    }
+
     func readDebugRegisters(_ range: Range<Int>) throws(HypervisorError) -> [UInt64] {
         try range.map { index throws(HypervisorError) in
             switch index {
-            case 31: try getSystemRegister(HV_SYS_REG_SP_EL1)
+            case 31: try getSystemRegister(stackRegister())
             case 32: try programCounter()
             case 33: try getRegister(HV_REG_CPSR)
             default: try getX(index)
@@ -215,7 +241,7 @@ private struct Execution {
     func writeDebugRegisters(start: Int, values: [UInt64]) throws(HypervisorError) {
         for (offset, value) in values.enumerated() {
             switch start + offset {
-            case 31: try setSystemRegister(HV_SYS_REG_SP_EL1, value: value)
+            case 31: try setSystemRegister(stackRegister(), value: value)
             case 32: try setRegister(HV_REG_PC, value: value)
             case 33: try setRegister(HV_REG_CPSR, value: value)
             default: try setX(start + offset, value: value)
@@ -232,7 +258,7 @@ private struct Execution {
         )
     }
 
-    func handleHVC(syndrome: UInt64, handler: any PSCIHandler) throws(HypervisorError) -> VMExitStatus? {
+    func handlePSCI(syndrome: UInt64, handler: any PSCIHandler) throws(HypervisorError) -> VMExitStatus? {
         guard syndrome & 0xFFFF == 0 else {
             try setX(0, value: UInt64.max)
             return nil
