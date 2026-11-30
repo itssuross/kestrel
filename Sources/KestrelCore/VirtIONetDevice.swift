@@ -1,4 +1,5 @@
 import Foundation
+import os
 
 public final class VirtIONetDevice: MMIODevice, @unchecked Sendable {
     public static let defaultBaseAddress: UInt64 = 0x0a00_9000
@@ -11,26 +12,21 @@ public final class VirtIONetDevice: MMIODevice, @unchecked Sendable {
     private static let maxFrameLength = Int(UInt16.max)
     private static let maxPendingFrames = 256
 
-    private struct Registers {
-        var deviceFeaturesSel: UInt32 = 0
-        var driverFeaturesSel: UInt32 = 0
-        var driverFeatures: [UInt32] = [0, 0]
-        var queueSel: UInt32 = 0
-        var interruptStatus: UInt32 = 0
-        var status: UInt32 = 0
-    }
-
-    private let lock = NSLock()
+    private let lock = OSAllocatedUnfairLock()
     private let rxQueue = VirtQueue(queueNumMax: 256)
     private let txQueue = VirtQueue(queueNumMax: 256)
     private let backend: (any NetworkBackend)?
     private let configSpace: [UInt8]
     private var memory: GuestMemory?
-    private var registers = Registers()
+    private let transport: VirtIOMMIOTransport
     private var interruptCallback: (@Sendable () -> Void)?
     private var pendingFrames: [[UInt8]] = []
 
     public init(memory: GuestMemory, backend: (any NetworkBackend)? = nil) {
+        transport = VirtIOMMIOTransport(
+            queues: [rxQueue, txQueue],
+            features: (1 << 5) | (1 << 16) | VirtQueue.featureIndirectDesc
+        )
         self.memory = memory
         self.backend = backend
         configSpace = (backend?.macAddress ?? .defaultGuest).array + [1, 0] // VIRTIO_NET_S_LINK_UP
@@ -45,25 +41,6 @@ public final class VirtIONetDevice: MMIODevice, @unchecked Sendable {
         lock.withLock {
             memory = nil
             pendingFrames.removeAll()
-        }
-    }
-
-    private var selectedQueue: VirtQueue? {
-        switch registers.queueSel {
-        case 0: rxQueue
-        case 1: txQueue
-        default: nil
-        }
-    }
-
-    private var driverReady: Bool { registers.status & 0xcc == 0x0c }
-    private var allowIndirect: Bool { registers.driverFeatures[0] & VirtQueue.featureIndirectDesc != 0 }
-
-    private func features(_ selector: UInt32) -> UInt32 {
-        switch selector {
-        case 0: (1 << 5) | (1 << 16) | VirtQueue.featureIndirectDesc // MAC, STATUS, INDIRECT_DESC
-        case 1: 1 // VERSION_1
-        default: 0
         }
     }
 
@@ -84,12 +61,7 @@ public final class VirtIONetDevice: MMIODevice, @unchecked Sendable {
             case 0x004: return 2
             case 0x008: return backend == nil ? 0 : 1
             case 0x00c: return 0x4b53_544c
-            case 0x010: return UInt64(features(registers.deviceFeaturesSel))
-            case 0x034: return UInt64(selectedQueue?.queueNumMax ?? 0)
-            case 0x044: return selectedQueue?.ready == true ? 1 : 0
-            case 0x060: return UInt64(registers.interruptStatus)
-            case 0x070: return UInt64(registers.status)
-            default: return 0
+            default: return transport.read(offset: offset)
             }
         }
     }
@@ -108,31 +80,11 @@ public final class VirtIONetDevice: MMIODevice, @unchecked Sendable {
         }
 
         let callback: (@Sendable () -> Void)? = lock.withLock {
-            switch offset {
-            case 0x014: registers.deviceFeaturesSel = word
-            case 0x020:
-                if registers.driverFeaturesSel < 2 {
-                    registers.driverFeatures[Int(registers.driverFeaturesSel)] = word
-                }
-            case 0x024: registers.driverFeaturesSel = word
-            case 0x030: registers.queueSel = word
-            case 0x050:
-                if word == 0 { return drainRX() }
-            case 0x064: registers.interruptStatus &= ~word
-            case 0x070:
-                if word == 0 {
-                    registers = Registers()
-                    rxQueue.reset()
-                    txQueue.reset()
-                    pendingFrames.removeAll()
-                } else {
-                    registers.status = word | (registers.status & 0x40) // DEVICE_NEEDS_RESET
-                    if registers.driverFeatures[1] != 1 || registers.driverFeatures[0] & ~features(0) != 0 {
-                        registers.status &= ~8 // FEATURES_OK
-                    }
-                    return drainRX()
-                }
-            default: selectedQueue?.configure(offset: offset, value: word)
+            if offset == 0x050 { return word == 0 ? drainRX() : nil }
+            transport.write(offset: offset, value: word)
+            if offset == 0x070 {
+                if word != 0 { return drainRX() }
+                pendingFrames.removeAll()
             }
             return nil
         }
@@ -150,15 +102,15 @@ public final class VirtIONetDevice: MMIODevice, @unchecked Sendable {
     }
 
     private func drainRX() -> (@Sendable () -> Void)? {
-        guard driverReady, let memory else { return nil }
+        guard transport.driverReady, let memory else { return nil }
         var completed = false
         do {
             while !pendingFrames.isEmpty,
-                  let chain = try rxQueue.popAvailableChain(memory: memory, allowIndirect: allowIndirect) {
+                  let chain = try rxQueue.popAvailableChain(memory: memory, allowIndirect: transport.allowIndirect) {
                 let frame = pendingFrames.removeFirst()
                 let length = (try? writeFrame(frame, to: chain.buffers, memory: memory)) ?? 0
                 try rxQueue.pushUsed(headIndex: chain.headIndex, bytesWritten: length, memory: memory)
-                registers.interruptStatus |= 1
+                transport.signalUsed()
                 completed = true
             }
         } catch {
@@ -169,16 +121,16 @@ public final class VirtIONetDevice: MMIODevice, @unchecked Sendable {
 
     private func processTX() -> (frames: [[UInt8]], callback: (@Sendable () -> Void)?, mayHaveMore: Bool) {
         let limit = txQueue.queueNum
-        guard driverReady, limit > 0, let memory else { return ([], nil, false) }
+        guard transport.driverReady, limit > 0, let memory else { return ([], nil, false) }
         var frames: [[UInt8]] = []
         var completed: UInt32 = 0
         do {
             while completed < limit,
-                  let chain = try txQueue.popAvailableChain(memory: memory, allowIndirect: allowIndirect) {
+                  let chain = try txQueue.popAvailableChain(memory: memory, allowIndirect: transport.allowIndirect) {
                 let frame = try? readFrame(from: chain.buffers, memory: memory)
                 try txQueue.pushUsed(headIndex: chain.headIndex, bytesWritten: 0, memory: memory)
                 if let frame { frames.append(frame) }
-                registers.interruptStatus |= 1
+                transport.signalUsed()
                 completed += 1
             }
         } catch {
@@ -188,8 +140,7 @@ public final class VirtIONetDevice: MMIODevice, @unchecked Sendable {
     }
 
     private func queueFailed() -> (@Sendable () -> Void)? {
-        registers.status |= 0x40 // DEVICE_NEEDS_RESET
-        registers.interruptStatus |= 2 // Configuration change
+        transport.signalFailure()
         return interruptCallback
     }
 
