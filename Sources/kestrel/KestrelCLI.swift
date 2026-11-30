@@ -5,17 +5,17 @@ import KestrelCore
 @main
 struct KestrelCLI {
     private static let bytesPerMiB = 1024 * 1024
-    private static let usage = "Usage: kestrel --kernel <path> [--initrd <path>] [--append <cmdline>] [--ram-mb <mb>] [--cpus <count>] [--drive <path> [--drive-readonly]] [--gdb <port> [--freeze]] [--no-stdin] [--verbose]\n"
+    private static let usage = "Usage: kestrel --kernel <path> [--initrd <path>] [--append <cmdline>] [--ram-mb <mb>] [--cpus <count>] [--drive <path[:ro|:rw]>]... [--drive-readonly] [--gdb <port> [--freeze]] [--no-stdin] [--verbose]\n"
         + "  --initrd <path> Load an initial ramdisk into guest RAM\n"
         + "  --append <cmdline> Pass a command line to the kernel (quote it as one argument)\n"
         + "  --ram-mb <mb>  Guest RAM in MiB (default 64)\n"
         + "  --cpus <count> Number of vCPUs, 1 through 8 (default 1)\n"
-        + "  --drive <path> Attach a raw disk image as a VirtIO block device\n"
-        + "  --drive-readonly  Open the drive read-only (default read/write)\n"
+        + "  --drive <path[:ro|:rw]> Attach a raw VirtIO disk image (repeat up to 8 times)\n"
+        + "  --drive-readonly  Default unsuffixed drives to read-only (otherwise read/write)\n"
         + "  --gdb <port>   Listen for GDB or LLDB on 127.0.0.1 (ports 1 through 65535)\n"
         + "  --freeze       Pause at guest entry until the debugger resumes (requires --gdb)\n"
         + "  --no-stdin     Disable serial input forwarding\n"
-        + "  --verbose      Show image format, entry point, DTB IPA, vCPUs, drive mode, initrd, and bootargs\n"
+        + "  --verbose      Show image format, entry point, DTB IPA, vCPUs, drives, initrd, and bootargs\n"
         + "  --help         Show this help\n"
         + "Press Ctrl-A then x to exit when stdin is a terminal."
 
@@ -27,7 +27,7 @@ struct KestrelCLI {
             var appendArgs: String?
             var ramSize = 64 * bytesPerMiB
             var cpuCount = 1
-            var drivePath: String?
+            var driveArguments: [String] = []
             var driveReadOnly = false
             var gdbPort: UInt16?
             var freeze = false
@@ -57,7 +57,8 @@ struct KestrelCLI {
                     }
                     cpuCount = count
                 case "--drive":
-                    drivePath = try takeValue(for: flag, from: &arguments)
+                    guard driveArguments.count < VirtualMachine.maxBlockDevices else { throw CLIError.tooManyDrives }
+                    driveArguments.append(try takeValue(for: flag, from: &arguments))
                 case "--drive-readonly":
                     driveReadOnly = true
                 case "--gdb":
@@ -76,11 +77,12 @@ struct KestrelCLI {
             }
             guard let kernelPath else { throw CLIError.missingKernel }
 
-            guard drivePath != nil || !driveReadOnly else { throw CLIError.missingDrive }
+            guard !driveArguments.isEmpty || !driveReadOnly else { throw CLIError.missingDrive }
             guard gdbPort != nil || !freeze else { throw CLIError.missingGDBPort }
-            let storage = try drivePath.map { try FileBlockStorage(path: $0, readOnly: driveReadOnly) }
+            let drives = try driveArguments.map { try parseDrive($0, defaultReadOnly: driveReadOnly) }
+            let storages = try drives.map { try FileBlockStorage(path: $0.path, readOnly: $0.readOnly) }
             let image = try Data(contentsOf: URL(fileURLWithPath: kernelPath))
-            let vm = try VirtualMachine(ramSize: ramSize, cpuCount: cpuCount, blockStorage: storage)
+            let vm = try VirtualMachine(ramSizeBytes: ramSize, cpuCount: cpuCount, blockStorages: storages)
             let loaded = try vm.loadKernel(image)
             if let initrdPath {
                 let initrdData = try Data(contentsOf: URL(fileURLWithPath: initrdPath))
@@ -90,12 +92,14 @@ struct KestrelCLI {
             if verbose {
                 let entryPoint = String(loaded.entryPoint, radix: 16)
                 let dtbIPA = String(vm.dtbIPA, radix: 16)
-                let drive = drivePath.map { " drive=\($0) (\(driveReadOnly ? "ro" : "rw"))" } ?? ""
+                let driveDetails = drives.enumerated().map { index, drive in
+                    " drive[\(index)]=\(drive.path) (\(drive.readOnly ? "ro" : "rw"))"
+                }.joined()
                 let initrd = vm.initrdRange.map {
                     " initrd=0x\(String($0.lowerBound, radix: 16))..<0x\(String($0.upperBound, radix: 16))"
                 } ?? ""
                 let bootargs = appendArgs.map { " bootargs=\($0.debugDescription)" } ?? ""
-                let diagnostic = "kestrel: format=\(loaded.format.rawValue) entry=0x\(entryPoint) dtb=0x\(dtbIPA) cpus=\(cpuCount)\(drive)\(initrd)\(bootargs)\n"
+                let diagnostic = "kestrel: format=\(loaded.format.rawValue) entry=0x\(entryPoint) dtb=0x\(dtbIPA) cpus=\(cpuCount)\(driveDetails)\(initrd)\(bootargs)\n"
                 try? FileHandle.standardError.write(contentsOf: Data(diagnostic.utf8))
             }
             if let gdbPort {
@@ -123,6 +127,16 @@ struct KestrelCLI {
         return try vm.run()
     }
 
+    private static func parseDrive(
+        _ argument: String, defaultReadOnly: Bool
+    ) throws(CLIError) -> (path: String, readOnly: Bool) {
+        let suffix = argument.suffix(3)
+        guard suffix == ":ro" || suffix == ":rw" else { return (argument, defaultReadOnly) }
+        let path = String(argument.dropLast(3))
+        guard !path.isEmpty else { throw .missingValue("--drive") }
+        return (path, suffix == ":ro")
+    }
+
     private static func takeValue(
         for flag: String,
         from arguments: inout ArraySlice<String>
@@ -136,6 +150,7 @@ struct KestrelCLI {
     private enum CLIError: Error, CustomStringConvertible {
         case missingKernel
         case missingDrive
+        case tooManyDrives
         case missingGDBPort
         case missingValue(String)
         case invalidCPUCount(String)
@@ -146,7 +161,8 @@ struct KestrelCLI {
 
         var description: String {
             switch self {
-            case .missingDrive: "--drive-readonly requires --drive <path>"
+            case .missingDrive: "--drive-readonly requires --drive <path[:ro|:rw]>"
+            case .tooManyDrives: "--drive supports at most \(VirtualMachine.maxBlockDevices) disks"
             case .missingGDBPort: "--freeze requires --gdb <port>"
             case .missingKernel: "Pass --kernel <path> to load an ELF64, Linux Image, or raw ARM64 kernel"
             case let .missingValue(flag): "\(flag) requires a value"
