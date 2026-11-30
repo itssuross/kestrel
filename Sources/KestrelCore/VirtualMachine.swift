@@ -11,11 +11,13 @@ public final class VirtualMachine: PSCIHandler, @unchecked Sendable {
     private let networkBackend: (any NetworkBackend)?
     public let uart: PL011UART
     public let rtc = PL031RTC()
+    public let gpio = PL061GPIO()
     public let virtioBlocks: [VirtIOBlockDevice]
     public var virtioBlock: VirtIOBlockDevice { virtioBlocks[0] }
     public let virtioRNG: VirtIORNGDevice
     public let virtioNet: VirtIONetDevice
     public let gic: GICv2
+    public private(set) var pflash: PFlashDevice?
     public private(set) var initrdRange: Range<UInt64>?
     public private(set) var debugController: DebugController?
     public private(set) var gdbServer: GDBStubServer?
@@ -109,6 +111,9 @@ public final class VirtualMachine: PSCIHandler, @unchecked Sendable {
         uart.onInterrupt = { [gic] in
             gic.setPending(intID: PL011UART.defaultIRQIntID, onCPU: 0)
         }
+        gpio.onInterrupt = { [gic] in
+            gic.setPending(intID: PL061GPIO.defaultIRQIntID, onCPU: 0)
+        }
         virtioRNG.onInterrupt = { [gic] in
             gic.setPending(intID: VirtIORNGDevice.defaultIRQIntID, onCPU: 0)
         }
@@ -119,6 +124,7 @@ public final class VirtualMachine: PSCIHandler, @unchecked Sendable {
         mmio.register(virtioNet)
         mmio.register(uart)
         mmio.register(rtc)
+        mmio.register(gpio)
         mmio.register(gic.distributorDevice)
         mmio.register(gic.cpuInterfaceDevice)
         gic.onPendingChanged = { [vcpus] cpu in vcpus[cpu].kick() }
@@ -135,8 +141,25 @@ public final class VirtualMachine: PSCIHandler, @unchecked Sendable {
             for device in virtioBlocks { device.detachMemory() }
             virtioRNG.detachMemory()
             virtioNet.detachMemory()
+            pflash?.unmap()
+            pflash = nil
             memory = nil
             _ = hv_vm_destroy()
+        }
+    }
+
+    public func loadFirmware(_ biosData: Data, nvramPath: String? = nil) throws {
+        try condition.withLock {
+            guard !running else {
+                throw HypervisorError.framework(code: hv_return_t(HV_BUSY), context: "loadFirmware")
+            }
+            guard pflash == nil else {
+                throw HypervisorError.framework(code: hv_return_t(HV_BUSY), context: "PFlash already loaded")
+            }
+            let flash = try PFlashDevice(biosData: biosData, nvramPath: nvramPath)
+            mmio.register(flash.codeFlashMMIO)
+            pflash = flash
+            loadedEntryPC = PFlashDevice.bank0BaseIPA
         }
     }
 
@@ -170,7 +193,7 @@ public final class VirtualMachine: PSCIHandler, @unchecked Sendable {
             image, into: memory, rawLoadIPA: loadIPA,
             upperBoundIPA: initrdRange?.lowerBound ?? stacksBottomIPA
         )
-        loadedEntryPC = loaded.entryPoint
+        if pflash == nil { loadedEntryPC = loaded.entryPoint }
         loadedKernelEndIPA = loaded.endIPA
         return loaded
     }
@@ -218,6 +241,7 @@ public final class VirtualMachine: PSCIHandler, @unchecked Sendable {
                 self.debugController = nil
                 self.gdbServer = nil
             }
+            try? pflash?.flushNVRAM()
             running = false
             stopRequested = false
             result = nil
@@ -227,7 +251,7 @@ public final class VirtualMachine: PSCIHandler, @unchecked Sendable {
         let kaslrSeed = UInt64.random(in: 0...UInt64.max)
         let dtb = DeviceTreeBuilder.buildVirtDTB(
             ramBase: memory.baseIPA, ramSize: UInt64(memory.size), cpuCount: vcpus.count,
-            virtioBlockSlots: virtioBlockSlots, hasVirtIONet: networkBackend != nil,
+            virtioBlockSlots: virtioBlockSlots, hasVirtIONet: networkBackend != nil, hasFlash: pflash != nil,
             bootargs: bootargs, initrdRange: initrdRange, kaslrSeed: kaslrSeed
         )
         try memory.write(data: dtb, atIPA: dtbIPA)
@@ -293,6 +317,10 @@ public final class VirtualMachine: PSCIHandler, @unchecked Sendable {
 
     public func psciSystemOff() { stop(.success(.systemOff)) }
     public func psciSystemReset() { stop(.success(.systemReset)) }
+
+    public func pressPowerButton() {
+        gpio.pressPowerButton()
+    }
 
     public func requestShutdown() {
         stop(.success(.systemOff), allowBeforeRun: true)
