@@ -8,11 +8,13 @@ public final class VirtualMachine: PSCIHandler, @unchecked Sendable {
     private var memory: GuestMemory!
     private let vcpus: [VirtualCPU]
     private let virtioBlockSlots: [(baseAddress: UInt64, spi: UInt32)]
+    private let networkBackend: (any NetworkBackend)?
     public let uart: PL011UART
     public let rtc = PL031RTC()
     public let virtioBlocks: [VirtIOBlockDevice]
     public var virtioBlock: VirtIOBlockDevice { virtioBlocks[0] }
     public let virtioRNG: VirtIORNGDevice
+    public let virtioNet: VirtIONetDevice
     public let gic: GICv2
     public private(set) var initrdRange: Range<UInt64>?
     public private(set) var debugController: DebugController?
@@ -38,24 +40,30 @@ public final class VirtualMachine: PSCIHandler, @unchecked Sendable {
 
     public convenience init(
         ramSize: Int, cpuCount: Int = 1,
-        blockStorage: (any BlockStorage)? = nil, uartSink: (@Sendable (UInt8) -> Void)? = nil
+        blockStorage: (any BlockStorage)? = nil, networkBackend: (any NetworkBackend)? = nil,
+        uartSink: (@Sendable (UInt8) -> Void)? = nil
     ) throws(HypervisorError) {
-        try self.init(ramSizeBytes: ramSize, cpuCount: cpuCount, blockStorage: blockStorage, uartSink: uartSink)
+        try self.init(
+            ramSizeBytes: ramSize, cpuCount: cpuCount, blockStorage: blockStorage,
+            networkBackend: networkBackend, uartSink: uartSink
+        )
     }
 
     public convenience init(
         ramSizeBytes: Int = 64 * 1024 * 1024, cpuCount: Int = 1,
-        blockStorage: (any BlockStorage)?, uartSink: (@Sendable (UInt8) -> Void)? = nil
+        blockStorage: (any BlockStorage)?, networkBackend: (any NetworkBackend)? = nil,
+        uartSink: (@Sendable (UInt8) -> Void)? = nil
     ) throws(HypervisorError) {
         try self.init(
             ramSizeBytes: ramSizeBytes, cpuCount: cpuCount,
-            blockStorages: blockStorage.map { [$0] } ?? [], uartSink: uartSink
+            blockStorages: blockStorage.map { [$0] } ?? [], networkBackend: networkBackend, uartSink: uartSink
         )
     }
 
     public init(
         ramSizeBytes: Int = 64 * 1024 * 1024, cpuCount: Int = 1,
-        blockStorages: [any BlockStorage] = [], uartSink: (@Sendable (UInt8) -> Void)? = nil
+        blockStorages: [any BlockStorage] = [], networkBackend: (any NetworkBackend)? = nil,
+        uartSink: (@Sendable (UInt8) -> Void)? = nil
     ) throws(HypervisorError) {
         guard blockStorages.count <= Self.maxBlockDevices else {
             throw .framework(
@@ -68,6 +76,7 @@ public final class VirtualMachine: PSCIHandler, @unchecked Sendable {
         guard ramSizeBytes > Int(Self.reservationSize) * (cpuCount + 1) else {
             throw .invalidMemorySize(ramSizeBytes)
         }
+        self.networkBackend = networkBackend
         gic = GICv2(cpuCount: cpuCount)
         vcpus = (0..<cpuCount).map(VirtualCPU.init(cpuIndex:))
         uart = PL011UART(sink: uartSink)
@@ -86,6 +95,7 @@ public final class VirtualMachine: PSCIHandler, @unchecked Sendable {
             virtioBlocks = attached.isEmpty ? [VirtIOBlockDevice(memory: ram, storage: nil)] : attached
             virtioBlockSlots = attached.map { ($0.baseAddress, $0.irqIntID - 32) }
             virtioRNG = VirtIORNGDevice(memory: ram)
+            virtioNet = VirtIONetDevice(memory: ram, backend: networkBackend)
         } catch {
             _ = hv_vm_destroy()
             throw error
@@ -102,7 +112,11 @@ public final class VirtualMachine: PSCIHandler, @unchecked Sendable {
         virtioRNG.onInterrupt = { [gic] in
             gic.setPending(intID: VirtIORNGDevice.defaultIRQIntID, onCPU: 0)
         }
+        virtioNet.onInterrupt = { [gic] in
+            gic.setPending(intID: VirtIONetDevice.defaultIRQIntID, onCPU: 0)
+        }
         mmio.register(virtioRNG)
+        mmio.register(virtioNet)
         mmio.register(uart)
         mmio.register(rtc)
         mmio.register(gic.distributorDevice)
@@ -120,6 +134,7 @@ public final class VirtualMachine: PSCIHandler, @unchecked Sendable {
         if memory != nil {
             for device in virtioBlocks { device.detachMemory() }
             virtioRNG.detachMemory()
+            virtioNet.detachMemory()
             memory = nil
             _ = hv_vm_destroy()
         }
@@ -187,7 +202,13 @@ public final class VirtualMachine: PSCIHandler, @unchecked Sendable {
             throw .framework(code: hv_return_t(HV_BUSY), context: "run")
         }
         running = true
+        var startedNetwork = false
         defer {
+            if startedNetwork {
+                condition.unlock()
+                networkBackend?.stop()
+                condition.lock()
+            }
             if let debugController, let gdbServer {
                 debugController.notifyVMExited(statusCode: 0)
                 condition.unlock()
@@ -206,9 +227,23 @@ public final class VirtualMachine: PSCIHandler, @unchecked Sendable {
         let kaslrSeed = UInt64.random(in: 0...UInt64.max)
         let dtb = DeviceTreeBuilder.buildVirtDTB(
             ramBase: memory.baseIPA, ramSize: UInt64(memory.size), cpuCount: vcpus.count,
-            virtioBlockSlots: virtioBlockSlots, bootargs: bootargs, initrdRange: initrdRange, kaslrSeed: kaslrSeed
+            virtioBlockSlots: virtioBlockSlots, hasVirtIONet: networkBackend != nil,
+            bootargs: bootargs, initrdRange: initrdRange, kaslrSeed: kaslrSeed
         )
         try memory.write(data: dtb, atIPA: dtbIPA)
+        if let networkBackend {
+            condition.unlock()
+            do {
+                defer { condition.lock() }
+                try networkBackend.start(onFrameReceived: virtioNet.deliverIncomingFrame)
+                startedNetwork = true
+            } catch let error as HypervisorError {
+                throw error
+            } catch {
+                throw .framework(code: hv_return_t(HV_ERROR), context: "NetworkBackend.start")
+            }
+        }
+        if let result { return try result.get() }
         finished = 0
         startLocked(cpu: 0, entry: entryPC ?? loadedEntryPC, x0: dtbIPA)
         while finished < threads.count { condition.wait() }
