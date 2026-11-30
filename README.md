@@ -1,4 +1,4 @@
-# Kestrel v0.6.0
+# Kestrel v0.7.0
 
 Kestrel (`itssuross/kestrel`) boots Linux ARM64 `Image` files, AArch64 ELF64
 kernels, and raw ARM64 images on Apple Silicon. It supports an optional
@@ -72,6 +72,8 @@ host input through a guest IRQ handler. The RNG and RTC test checks the
 clock timestamp, the entropy DMA buffer, and the completion interrupt.
 The Linux `Image` test checks early FP access, BSS zeroing, initrd contents,
 and the kernel command line in the FDT from inside the guest.
+The GDB test verifies breakpoint patching and restoration, register and
+RAM inspection, two hardware single-steps, and the VM's exit reply.
 
 ## Run a guest
 
@@ -124,6 +126,48 @@ routes software-generated interrupts between cores. Each core acknowledges
 its virtual timer interrupt (PPI 27) through `GICC_IAR`. Writing 27 to
 `GICC_EOIR` lets the hypervisor unmask that core’s timer before guest execution
 resumes.
+
+## Debug a guest with GDB or LLDB
+
+```sh
+.build/debug/kestrel --kernel ./kernel.bin --gdb 1234 --freeze
+```
+
+`--gdb <port>` starts a zero-dependency GDB Remote Serial Protocol server
+on `127.0.0.1`. Add `--freeze` to pause at guest entry until the debugger
+resumes. The server supports AArch64 software breakpoints, hardware
+instruction stepping, and register and memory reads and writes. Memory and
+breakpoint addresses refer to guest physical RAM. The commands below use
+an instruction four bytes past the default raw image entry address.
+
+In LLDB:
+
+```text
+(lldb) gdb-remote 127.0.0.1:1234
+(lldb) breakpoint set --address 0x40080004
+(lldb) continue
+(lldb) register read x4 pc
+(lldb) thread step-inst
+```
+
+In a GDB build with AArch64 target support:
+
+```text
+(gdb) set architecture aarch64
+(gdb) target remote 127.0.0.1:1234
+(gdb) break *0x40080004
+(gdb) continue
+(gdb) info registers x4 pc
+(gdb) stepi
+```
+
+## Guest exception diagnostics
+
+Unhandled guest exceptions, including unmapped MMIO aborts and `BRK`
+without the GDB stub enabled, print an architectural crash dump to stderr.
+The dump identifies the vCPU and exception class, decodes `EC` and `ISS`
+from `ESR_EL2`, and shows the fault IPA, `PC`, `CPSR`, `SP_EL1`,
+`ELR_EL1`, `ESR_EL1`, and all 31 general-purpose registers.
 
 ## License
 
