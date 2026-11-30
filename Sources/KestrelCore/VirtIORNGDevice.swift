@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import os
 
 public final class VirtIORNGDevice: MMIODevice, @unchecked Sendable {
     public static let defaultBaseAddress: UInt64 = 0x0a00_1000
@@ -8,22 +9,17 @@ public final class VirtIORNGDevice: MMIODevice, @unchecked Sendable {
     public let baseAddress = defaultBaseAddress
     public let size = defaultSize
 
-    private struct Registers {
-        var deviceFeaturesSel: UInt32 = 0
-        var driverFeaturesSel: UInt32 = 0
-        var driverFeatures: [UInt32] = [0, 0]
-        var queueSel: UInt32 = 0
-        var interruptStatus: UInt32 = 0
-        var status: UInt32 = 0
-    }
-
-    private let lock = NSLock()
+    private let lock = OSAllocatedUnfairLock()
     private let queue = VirtQueue(queueNumMax: 64)
     private var memory: GuestMemory?
-    private var registers = Registers()
+    private let transport: VirtIOMMIOTransport
     private var interruptCallback: (@Sendable () -> Void)?
 
     public init(memory: GuestMemory) {
+        transport = VirtIOMMIOTransport(
+            queues: [queue],
+            features: VirtQueue.featureIndirectDesc
+        )
         self.memory = memory
     }
 
@@ -36,14 +32,6 @@ public final class VirtIORNGDevice: MMIODevice, @unchecked Sendable {
         lock.withLock { memory = nil }
     }
 
-    private func features(_ selector: UInt32) -> UInt32 {
-        switch selector {
-        case 0: VirtQueue.featureIndirectDesc
-        case 1: 1
-        default: 0
-        }
-    }
-
     public func read(offset: UInt64, accessSize: Int) -> UInt64 {
         guard accessSize == 4 else { return 0 }
         return lock.withLock {
@@ -52,12 +40,7 @@ public final class VirtIORNGDevice: MMIODevice, @unchecked Sendable {
             case 0x004: return 2
             case 0x008: return 4
             case 0x00c: return 0x4b53_544c
-            case 0x010: return UInt64(features(registers.deviceFeaturesSel))
-            case 0x034: return registers.queueSel == 0 ? UInt64(queue.queueNumMax) : 0
-            case 0x044: return registers.queueSel == 0 && queue.ready ? 1 : 0
-            case 0x060: return UInt64(registers.interruptStatus)
-            case 0x070: return UInt64(registers.status)
-            default: return 0
+            default: return transport.read(offset: offset)
             }
         }
     }
@@ -66,31 +49,10 @@ public final class VirtIORNGDevice: MMIODevice, @unchecked Sendable {
         guard accessSize == 4 else { return }
         let word = UInt32(truncatingIfNeeded: value)
         let callback: (@Sendable () -> Void)? = lock.withLock {
-            switch offset {
-            case 0x014: registers.deviceFeaturesSel = word
-            case 0x020:
-                if registers.driverFeaturesSel < 2 {
-                    registers.driverFeatures[Int(registers.driverFeaturesSel)] = word
-                }
-            case 0x024: registers.driverFeaturesSel = word
-            case 0x030: registers.queueSel = word
-            case 0x050:
-                if word == 0, let memory, processQueue(memory) {
-                    return interruptCallback
-                }
-            case 0x064: registers.interruptStatus &= ~word
-            case 0x070:
-                if word == 0 {
-                    registers = Registers()
-                    queue.reset()
-                } else {
-                    registers.status = word | (registers.status & 0x40)
-                    if registers.driverFeatures[1] != 1 || registers.driverFeatures[0] & ~features(0) != 0 {
-                        registers.status &= ~8 // FEATURES_OK
-                    }
-                }
-            default:
-                if registers.queueSel == 0 { queue.configure(offset: offset, value: word) }
+            if offset == 0x050 {
+                if word == 0, let memory, processQueue(memory) { return interruptCallback }
+            } else {
+                transport.write(offset: offset, value: word)
             }
             return nil
         }
@@ -98,19 +60,17 @@ public final class VirtIORNGDevice: MMIODevice, @unchecked Sendable {
     }
 
     private func processQueue(_ memory: GuestMemory) -> Bool {
-        guard registers.status & 0xcc == 0x0c else { return false }
-        let allowIndirect = registers.driverFeatures[0] & VirtQueue.featureIndirectDesc != 0
+        guard transport.driverReady else { return false }
         var completed = false
         do {
-            while let chain = try queue.popAvailableChain(memory: memory, allowIndirect: allowIndirect) {
+            while let chain = try queue.popAvailableChain(memory: memory, allowIndirect: transport.allowIndirect) {
                 let length = (try? fillChain(chain.buffers, memory)) ?? 0
                 try queue.pushUsed(headIndex: chain.headIndex, bytesWritten: length, memory: memory)
-                registers.interruptStatus |= 1
+                transport.signalUsed()
                 completed = true
             }
         } catch {
-            registers.status |= 0x40 // DEVICE_NEEDS_RESET
-            registers.interruptStatus |= 2
+            transport.signalFailure()
             return true
         }
         return completed
