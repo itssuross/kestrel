@@ -12,6 +12,8 @@ public final class VirtualMachine: PSCIHandler, @unchecked Sendable {
     public let virtioBlock: VirtIOBlockDevice
     public let virtioRNG: VirtIORNGDevice
     public let gic: GICv2
+    public private(set) var initrdRange: Range<UInt64>?
+    public var bootargs: String?
     private let mmio = MMIODispatcher()
     private let condition = NSCondition()
     private var threads: [Int: Thread] = [:]
@@ -20,9 +22,14 @@ public final class VirtualMachine: PSCIHandler, @unchecked Sendable {
     private var stopRequested = false
     private var result: Result<VMExitStatus, HypervisorError>?
     private var loadedEntryPC = GuestMemory.defaultKernelLoadIPA
+    private var loadedKernelEndIPA: UInt64 = GuestMemory.defaultKernelLoadIPA
 
     public var dtbIPA: UInt64 {
         memory.baseIPA + UInt64(memory.size) - Self.reservationSize
+    }
+
+    private var stacksBottomIPA: UInt64 {
+        dtbIPA - UInt64(vcpus.count) * Self.reservationSize
     }
 
     public convenience init(
@@ -93,12 +100,33 @@ public final class VirtualMachine: PSCIHandler, @unchecked Sendable {
         condition.lock()
         defer { condition.unlock() }
         guard !running else { throw HypervisorError.framework(code: hv_return_t(HV_BUSY), context: "loadKernel") }
-        let loaded = try ELF64Loader.load(
+        let loaded = try ARM64ImageLoader.load(
             image, into: memory, rawLoadIPA: loadIPA,
-            upperBoundIPA: dtbIPA - UInt64(vcpus.count) * Self.reservationSize
+            upperBoundIPA: initrdRange?.lowerBound ?? stacksBottomIPA
         )
         loadedEntryPC = loaded.entryPoint
+        loadedKernelEndIPA = loaded.endIPA
         return loaded
+    }
+
+    public func loadInitrd(_ data: Data) throws(HypervisorError) -> Range<UInt64> {
+        condition.lock()
+        defer { condition.unlock() }
+        guard !running else { throw .framework(code: hv_return_t(HV_BUSY), context: "loadInitrd") }
+
+        let alignedSize = (UInt64(data.count) + 4095) & ~UInt64(4095)
+        let stacksBottomIPA = self.stacksBottomIPA
+        guard alignedSize <= stacksBottomIPA - memory.baseIPA else {
+            throw .memoryOutOfBounds(ipa: memory.baseIPA, count: data.count)
+        }
+        let startIPA = (stacksBottomIPA - alignedSize) & ~UInt64(4095)
+        guard startIPA >= memory.baseIPA, startIPA >= loadedKernelEndIPA else {
+            throw .memoryOutOfBounds(ipa: startIPA, count: data.count)
+        }
+        let range = startIPA..<(startIPA + UInt64(data.count))
+        try memory.write(data: data, atIPA: startIPA)
+        initrdRange = range
+        return range
     }
 
     public func run(entryPC: UInt64? = nil) throws(HypervisorError) -> VMExitStatus {
@@ -110,9 +138,10 @@ public final class VirtualMachine: PSCIHandler, @unchecked Sendable {
             result = nil
         }
         if let result { return try result.get() }
+        let kaslrSeed = UInt64.random(in: 0...UInt64.max)
         let dtb = DeviceTreeBuilder.buildVirtDTB(
             ramBase: memory.baseIPA, ramSize: UInt64(memory.size), cpuCount: vcpus.count,
-            hasVirtIOBlock: hasVirtIOBlock
+            hasVirtIOBlock: hasVirtIOBlock, bootargs: bootargs, initrdRange: initrdRange, kaslrSeed: kaslrSeed
         )
         try memory.write(data: dtb, atIPA: dtbIPA)
         running = true
