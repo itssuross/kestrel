@@ -1212,6 +1212,104 @@ final class KestrelBootTests: XCTestCase {
         XCTAssertEqual(capture.text, message)
     }
 
+    func testPFlashFirmwareBootNVRAMAndPL061PowerButton() throws {
+        if try runInSignedXCTest(method: String(#function.dropLast(2))) { return }
+        let guest = """
+        LfirmwareEntry:
+            adr x2, LfirmwareEntry
+            cbnz x2, Lfailure
+            movz x1, #0x43ff, lsl #16
+            cmp x0, x1
+            b.ne Lfailure
+            ldr w3, [x2]
+            strb wzr, [x2]
+            strh wzr, [x2]
+            str wzr, [x2]
+            ldr w4, [x2]
+            cmp w3, w4
+            b.ne Lfailure
+
+            mov x2, #0x04000000
+            movz w3, #0x524d
+            movk w3, #0x4e56, lsl #16
+            str w3, [x2]
+            ldr w4, [x2]
+            cmp w3, w4
+            b.ne Lfailure
+
+            adr x0, Lvectors
+            msr VBAR_EL1, x0
+            isb
+            mov x0, #0x08000000
+            mov x20, #0x08010000
+            mov x19, #0x09030000
+            mov x21, #0x40000000
+            mov w1, #1
+            str w1, [x0]
+            str w1, [x20]
+            mov w2, #0xf0
+            str w2, [x20, #4]
+            mov w2, #(1 << 7)
+            str w2, [x0, #0x104]
+            mov w2, #(1 << 3)
+            str w2, [x19, #0x410]
+            msr DAIFClr, #2
+            mrs x3, CNTFRQ_EL0
+            mrs x4, CNTVCT_EL0
+            add x4, x4, x3, lsl #1
+        Lwait:
+            wfi
+            mrs x5, CNTVCT_EL0
+            cmp x5, x4
+            b.lo Lwait
+            b Lfailure
+
+            .balign 2048
+        Lvectors:
+            .space 0x280
+            ldr w16, [x20, #0x0c]
+            cmp w16, #39
+            b.ne Lfailure
+            ldr w17, [x19, #0x418]
+            tbz w17, #3, Lfailure
+            mov w17, #0xff
+            str w17, [x19, #0x41c]
+            ldr w17, [x19, #0x418]
+            cbnz w17, Lfailure
+            str w16, [x20, #0x10]
+            mov w17, #1
+            str w17, [x21]
+            b Lsuccess
+            .space 0x800 - (. - Lvectors)
+        """
+        let message = "PFLASH+GPIO OK"
+        let biosData = try assembleGuest(guest, message: message)
+        let capture = UARTCapture()
+        let vm = try VirtualMachine(uartSink: capture.append)
+        try vm.loadFirmware(biosData)
+        let powerButton = Thread {
+            let deadline = ProcessInfo.processInfo.systemUptime + 2
+            while !Thread.current.isCancelled && ProcessInfo.processInfo.systemUptime < deadline {
+                if vm.gpio.read(offset: 0x410, accessSize: 4) & (1 << 3) != 0 {
+                    Thread.sleep(forTimeInterval: 0.020)
+                    if !Thread.current.isCancelled { vm.pressPowerButton() }
+                    return
+                }
+                Thread.sleep(forTimeInterval: 0.001)
+            }
+        }
+        powerButton.start()
+        defer { powerButton.cancel() }
+
+        XCTAssertEqual(try vm.run(), .systemOff)
+        XCTAssertEqual(capture.text, message + "\n")
+        XCTAssertEqual(try vm.readGuestBytes(atIPA: 0x4000_0000, count: 4), Data([1, 0, 0, 0]))
+        let dtb = try vm.readGuestBytes(atIPA: vm.dtbIPA, count: 0x10000)
+        for node in ["flash@0", "pl061@9030000", "gpio-keys", "poweroff"] {
+            XCTAssertNotNil(dtb.range(of: Data("\(node)\0".utf8)))
+        }
+    }
+
     private func assertGDBRegisters(_ packet: String, x4: String, pc: String) {
         let bytes = Array(packet.utf8)
         XCTAssertEqual(bytes.count, 536)
