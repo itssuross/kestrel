@@ -1,4 +1,4 @@
-# Kestrel v0.7.0
+# Kestrel v0.8.0
 
 Kestrel (`itssuross/kestrel`) boots Linux ARM64 `Image` files, AArch64 ELF64
 kernels, and raw ARM64 images on Apple Silicon. It supports an optional
@@ -6,8 +6,9 @@ initrd and kernel command line. Its Swift 6 runtime uses Apple's Hypervisor.fram
 guest RAM and multi-core execution. The boot vCPU starts in EL1h and can
 bring up secondary cores through PSCI. Guests have a GICv2 interrupt
 controller, an ARMv8 virtual timer per core, an interactive PL011 serial
-console, an ARM PL031 real-time clock, and VirtIO-MMIO v2 entropy and optional
-block devices.
+console, an ARM PL031 real-time clock, and VirtIO-MMIO v2 entropy and block
+devices. v0.8.0 adds indirect split virtqueues and support for up to eight
+VirtIO block drives.
 The loader and Flattened Device Tree (FDT) builder have zero external
 dependencies.
 
@@ -24,8 +25,9 @@ dependencies.
 | `0x0801_0000` | GICv2 CPU interface MMIO, size `0x10000` |
 | `0x0900_0000` | PL011 UART0 RX/TX MMIO, size `0x1000` |
 | `0x0901_0000` | PL031 real-time clock MMIO, size `0x1000` |
-| `0x0a00_0000` | VirtIO-MMIO v2 block transport, size `0x1000` |
+| `0x0a00_0000` | VirtIO-MMIO v2 block slot 0, size `0x1000` |
 | `0x0a00_1000` | VirtIO-MMIO v2 entropy transport, size `0x1000` |
+| `0x0a00_2000`–`0x0a00_8000` | VirtIO-MMIO v2 block slots 1–7, stride and size `0x1000` |
 | `0x4000_0000` | Read/write/execute guest RAM |
 | `0x4008_0000` | Default raw kernel load address and entry point |
 | `ramBase + text_offset` | Linux `Image` load address and entry point, with `0x80000` as the default offset |
@@ -35,8 +37,9 @@ dependencies.
 
 UART0 and RAM use QEMU `virt` base addresses. Kestrel reserves the top 64 KiB
 of page-aligned guest RAM for the FDT v17 blob, which describes the CPUs, RAM,
-GICv2, virtual timer, UART, PL031 RTC, VirtIO-RNG, and PSCI interface. Attaching a drive adds
-`/virtio_mmio@a000000` to the FDT. The `/chosen` node carries a random
+GICv2, virtual timer, UART, PL031 RTC, VirtIO-RNG, and PSCI interface. The FDT
+includes one `virtio,mmio` node per attached drive, starting with
+`/virtio_mmio@a000000`. The `/chosen` node carries a random
 `kaslr-seed` and, when configured, `bootargs`, `linux,initrd-start`, and
 `linux,initrd-end`. On boot CPU entry, `X0` and `SP_EL1` contain `dtbIPA`,
 `X1` through `X3` are zero, and `CPACR_EL1 = 0x0030_0000` enables FP and
@@ -48,12 +51,15 @@ Advanced SIMD at EL0 and EL1.
 | ARMv8 virtual timer (PPI 11) | 27 | Owning vCPU |
 | PL011 UART receive (SPI 1) | 33 | CPU 0 by default |
 | PL031 RTC alarm (SPI 2) | 34 | Reserved |
-| VirtIO-Blk used-ring interrupt (SPI 16) | 48 | CPU 0 by default |
+| VirtIO-Blk slot 0 used-ring interrupt (SPI 16) | 48 | CPU 0 by default |
 | VirtIO-RNG used-ring interrupt (SPI 17) | 49 | CPU 0 by default |
+| VirtIO-Blk slots 1–7 used-ring interrupts (SPIs 18–24) | 50–56 | CPU 0 by default |
 
 The PL031 RTC reports Unix time in seconds and accepts guest time loads.
 VirtIO-RNG supplies host-generated entropy on a split virtqueue with up to
-64 descriptors.
+64 descriptors. VirtIO-RNG and VirtIO-Blk share the `VirtQueue` split-ring
+engine and advertise `VIRTIO_F_INDIRECT_DESC` (bit 28). A driver that negotiates
+the feature can submit a descriptor table through a single ring descriptor.
 
 ## Build and test
 
@@ -67,7 +73,9 @@ tests cover raw and ELF64 images, BSS zeroing, the FDT pointer in `X0`, UART
 output, PSCI version, shutdown, and reset. They also verify timer IRQ delivery
 and a secondary core receiving an SGI after CPU_ON. The block test submits a
 write, flush, and read, checks each completion interrupt, and compares the
-guest readback with the written sector. The serial test injects and echoes
+guest readback with the written sector. The multi-drive test submits an
+indirect write to slot 0 and an indirect read from read-only slot 1, and
+checks the two completion interrupts. The serial test injects and echoes
 host input through a guest IRQ handler. The RNG and RTC test checks the
 clock timestamp, the entropy DMA buffer, and the completion interrupt.
 The Linux `Image` test checks early FP access, BSS zeroing, initrd contents,
@@ -82,7 +90,7 @@ RAM inspection, two hardware single-steps, and the VM's exit reply.
   --append "console=ttyAMA0 rdinit=/init" --verbose
 .build/debug/kestrel --kernel ./kernel.elf --ram-mb 64 --cpus 2 --verbose
 .build/debug/kestrel --kernel ./kernel.bin
-.build/debug/kestrel --kernel ./kernel.elf --drive ./disk.img --verbose
+.build/debug/kestrel --kernel ./kernel.elf --drive ./disk.img:rw --drive ./seed.img:ro --verbose
 .build/debug/kestrel --kernel ./kernel.elf --drive ./disk.img --drive-readonly
 .build/debug/kestrel --kernel ./kernel.elf --no-stdin
 .build/debug/kestrel --help
@@ -102,18 +110,20 @@ and exclusive end. Pass `--append` as one quoted argument to set
 Guest RAM defaults to 64 MiB. Use `--cpus` to configure 1–8 vCPUs (default 1).
 With `--verbose`, Kestrel writes the detected format (`elf64`, `linuxImage`, or
 `rawBinary`), entry point, DTB IPA, vCPU count, and any configured initrd
-range, bootargs, and drive path and mode to stderr before boot.
+range, bootargs, and indexed drive paths and modes to stderr before boot.
 
 UART output goes to stdout. Kestrel forwards stdin to the guest UART by
 default. When stdin is a terminal, Kestrel puts it in raw mode. Press
 `Ctrl-A` then `x` to shut down, or press `Ctrl-A` twice to send one literal
 `Ctrl-A` to the guest. Use `--no-stdin` to disable input forwarding.
 
-`--drive` opens an existing raw disk image read/write. Guest writes update the
-image in place, and a guest flush calls `fsync`. Add `--drive-readonly` to
-advertise read-only media and reject guest writes. Capacity is the number
-of complete 512-byte sectors in the image. The device supports read, write,
-and flush requests on one split virtqueue with up to 256 descriptors.
+Repeat `--drive <path[:ro|:rw]>` to attach up to eight existing raw disk
+images in command-line order. An unsuffixed path opens read/write by default.
+`--drive-readonly` changes that default to read-only, and an explicit suffix
+takes precedence. Read-only drives advertise read-only media and reject guest
+writes. Guest writes update read/write images in place, and a guest flush calls
+`fsync`. Capacity counts complete 512-byte sectors. Each drive supports read,
+write, and flush requests on one split virtqueue with up to 256 descriptors.
 
 Kestrel exposes PSCI 1.1 through `HVC #0` and implements `PSCI_VERSION`,
 `PSCI_FEATURES`, `CPU_ON`, `SYSTEM_OFF`, and `SYSTEM_RESET`. Both shutdown and reset
