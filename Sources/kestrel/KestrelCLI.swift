@@ -5,13 +5,15 @@ import KestrelCore
 @main
 struct KestrelCLI {
     private static let bytesPerMiB = 1024 * 1024
-    private static let usage = "Usage: kestrel --kernel <path> [--initrd <path>] [--append <cmdline>] [--ram-mb <mb>] [--cpus <count>] [--drive <path> [--drive-readonly]] [--no-stdin] [--verbose]\n"
+    private static let usage = "Usage: kestrel --kernel <path> [--initrd <path>] [--append <cmdline>] [--ram-mb <mb>] [--cpus <count>] [--drive <path> [--drive-readonly]] [--gdb <port> [--freeze]] [--no-stdin] [--verbose]\n"
         + "  --initrd <path> Load an initial ramdisk into guest RAM\n"
         + "  --append <cmdline> Pass a command line to the kernel (quote it as one argument)\n"
         + "  --ram-mb <mb>  Guest RAM in MiB (default 64)\n"
         + "  --cpus <count> Number of vCPUs, 1 through 8 (default 1)\n"
         + "  --drive <path> Attach a raw disk image as a VirtIO block device\n"
         + "  --drive-readonly  Open the drive read-only (default read/write)\n"
+        + "  --gdb <port>   Listen for GDB or LLDB on 127.0.0.1 (ports 1 through 65535)\n"
+        + "  --freeze       Pause at guest entry until the debugger resumes (requires --gdb)\n"
         + "  --no-stdin     Disable serial input forwarding\n"
         + "  --verbose      Show image format, entry point, DTB IPA, vCPUs, drive mode, initrd, and bootargs\n"
         + "  --help         Show this help\n"
@@ -27,6 +29,8 @@ struct KestrelCLI {
             var cpuCount = 1
             var drivePath: String?
             var driveReadOnly = false
+            var gdbPort: UInt16?
+            var freeze = false
             var noStdin = false
             var verbose = false
             while let flag = arguments.popFirst() {
@@ -56,6 +60,12 @@ struct KestrelCLI {
                     drivePath = try takeValue(for: flag, from: &arguments)
                 case "--drive-readonly":
                     driveReadOnly = true
+                case "--gdb":
+                    let value = try takeValue(for: flag, from: &arguments)
+                    guard let port = UInt16(value), port > 0 else { throw CLIError.invalidGDBPort(value) }
+                    gdbPort = port
+                case "--freeze":
+                    freeze = true
                 case "--no-stdin":
                     noStdin = true
                 case "--verbose":
@@ -67,6 +77,7 @@ struct KestrelCLI {
             guard let kernelPath else { throw CLIError.missingKernel }
 
             guard drivePath != nil || !driveReadOnly else { throw CLIError.missingDrive }
+            guard gdbPort != nil || !freeze else { throw CLIError.missingGDBPort }
             let storage = try drivePath.map { try FileBlockStorage(path: $0, readOnly: driveReadOnly) }
             let image = try Data(contentsOf: URL(fileURLWithPath: kernelPath))
             let vm = try VirtualMachine(ramSize: ramSize, cpuCount: cpuCount, blockStorage: storage)
@@ -86,6 +97,12 @@ struct KestrelCLI {
                 let bootargs = appendArgs.map { " bootargs=\($0.debugDescription)" } ?? ""
                 let diagnostic = "kestrel: format=\(loaded.format.rawValue) entry=0x\(entryPoint) dtb=0x\(dtbIPA) cpus=\(cpuCount)\(drive)\(initrd)\(bootargs)\n"
                 try? FileHandle.standardError.write(contentsOf: Data(diagnostic.utf8))
+            }
+            if let gdbPort {
+                let boundPort = try vm.enableGDBStub(port: gdbPort, freezeOnStart: freeze)
+                let frozen = freeze ? " (frozen at entry)" : ""
+                let message = "gdbstub: listening on 127.0.0.1:\(boundPort)\(frozen)\n"
+                try? FileHandle.standardError.write(contentsOf: Data(message.utf8))
             }
             let status = try run(vm, forwardStdin: !noStdin)
             switch status {
@@ -119,19 +136,23 @@ struct KestrelCLI {
     private enum CLIError: Error, CustomStringConvertible {
         case missingKernel
         case missingDrive
+        case missingGDBPort
         case missingValue(String)
         case invalidCPUCount(String)
         case invalidRAM(String)
+        case invalidGDBPort(String)
         case unknownArgument(String)
         case canceled
 
         var description: String {
             switch self {
             case .missingDrive: "--drive-readonly requires --drive <path>"
+            case .missingGDBPort: "--freeze requires --gdb <port>"
             case .missingKernel: "Pass --kernel <path> to load an ELF64, Linux Image, or raw ARM64 kernel"
             case let .missingValue(flag): "\(flag) requires a value"
             case let .invalidCPUCount(value): "Invalid vCPU count \(value), expected 1 through 8"
             case let .invalidRAM(value): "Invalid guest RAM size \(value) MiB"
+            case let .invalidGDBPort(value): "Invalid GDB port \(value), expected 1 through 65535"
             case let .unknownArgument(flag): "Unknown argument \(flag)"
             case .canceled: "Guest execution was canceled"
             }
