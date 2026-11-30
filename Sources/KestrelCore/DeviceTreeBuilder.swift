@@ -12,6 +12,9 @@ public enum DeviceTreeBuilder {
         uartBase: UInt64 = PL011UART.defaultBaseAddress,
         uartSize: UInt64 = PL011UART.defaultSize,
         cpuCount: Int = 1,
+        gicVersion: Int = 2,
+        hardwareGICv3: HardwareGICv3? = nil,
+        el2Enabled: Bool = false,
         virtioBlockSlots: [(baseAddress: UInt64, spi: UInt32)] = [],
         hasVirtIONet: Bool = false,
         hasFlash: Bool = false,
@@ -68,20 +71,36 @@ public enum DeviceTreeBuilder {
             tree.endNode()
         }
 
-        tree.beginNode("intc@\(String(GICv2.distributorBaseAddress, radix: 16))")
-        tree.property("compatible", "arm,cortex-a15-gic")
-        tree.property("#interrupt-cells", [3])
-        tree.property("interrupt-controller", [])
-        tree.property("phandle", [1])
-        tree.property("reg", cells(GICv2.distributorBaseAddress) + cells(GICv2.distributorSize)
-            + cells(GICv2.cpuInterfaceBaseAddress) + cells(GICv2.cpuInterfaceSize))
+        precondition(gicVersion == 2 || gicVersion == 3)
+        tree.beginNode("intc@8000000")
+        if gicVersion == 3 {
+            let distSize = hardwareGICv3?.distributorSize ?? 0x10000
+            let redistSize = hardwareGICv3?.redistributorRegionSize ?? (0x20000 * cpuCount)
+            tree.property("compatible", "arm,gic-v3")
+            tree.property("#interrupt-cells", [3])
+            tree.property("#address-cells", [2])
+            tree.property("#size-cells", [2])
+            tree.property("ranges", [])
+            if el2Enabled { tree.property("interrupts", [1, 9, 4]) }
+            tree.property("interrupt-controller", [])
+            tree.property("phandle", [1])
+            tree.property("reg", cells(HardwareGICv3.distributorBaseAddress) + cells(UInt64(distSize))
+                + cells(HardwareGICv3.redistributorBaseAddress) + cells(UInt64(redistSize)))
+        } else {
+            tree.property("compatible", "arm,cortex-a15-gic")
+            tree.property("#interrupt-cells", [3])
+            tree.property("interrupt-controller", [])
+            tree.property("phandle", [1])
+            tree.property("reg", cells(GICv2.distributorBaseAddress) + cells(GICv2.distributorSize)
+                + cells(GICv2.cpuInterfaceBaseAddress) + cells(GICv2.cpuInterfaceSize))
+        }
         tree.endNode()
 
-        let cpuMask = UInt32(((1 << min(max(cpuCount, 1), 8)) - 1) << 8)
+        let timerFlags: UInt32 = gicVersion == 2 ? UInt32(((1 << cpuCount) - 1) << 8) | 8 : 4
         tree.beginNode("timer")
         tree.property("compatible", "arm,armv8-timer")
         tree.property("always-on", [])
-        tree.property("interrupts", [1, 13, cpuMask | 8, 1, 14, cpuMask | 8, 1, 11, cpuMask | 8, 1, 10, cpuMask | 8])
+        tree.property("interrupts", [1, 13, timerFlags, 1, 14, timerFlags, 1, 11, timerFlags, 1, 10, timerFlags])
         tree.endNode()
 
         let apbClock: UInt32 = 2
@@ -153,7 +172,7 @@ public enum DeviceTreeBuilder {
 
         tree.beginNode("psci")
         tree.property("compatible", "arm,psci-1.0\0arm,psci-0.2")
-        tree.property("method", "hvc")
+        tree.property("method", el2Enabled ? "smc" : "hvc")
         tree.endNode()
 
         tree.endNode()
@@ -191,6 +210,9 @@ public enum DeviceTreeBuilder {
         uartBase: UInt64 = PL011UART.defaultBaseAddress,
         uartSize: UInt64 = PL011UART.defaultSize,
         cpuCount: Int = 1,
+        gicVersion: Int = 2,
+        hardwareGICv3: HardwareGICv3? = nil,
+        el2Enabled: Bool = false,
         hasVirtIOBlock: Bool,
         hasVirtIONet: Bool = false,
         hasFlash: Bool = false,
@@ -201,7 +223,8 @@ public enum DeviceTreeBuilder {
         let slots = hasVirtIOBlock ? [(VirtIOBlockDevice.defaultBaseAddress, VirtIOBlockDevice.defaultIRQIntID - 32)] : []
         return buildVirtDTB(
             ramBase: ramBase, ramSize: ramSize, uartBase: uartBase, uartSize: uartSize,
-            cpuCount: cpuCount, virtioBlockSlots: slots, hasVirtIONet: hasVirtIONet, hasFlash: hasFlash,
+            cpuCount: cpuCount, gicVersion: gicVersion, hardwareGICv3: hardwareGICv3, el2Enabled: el2Enabled,
+            virtioBlockSlots: slots, hasVirtIONet: hasVirtIONet, hasFlash: hasFlash,
             bootargs: bootargs, initrdRange: initrdRange, kaslrSeed: kaslrSeed
         )
     }
