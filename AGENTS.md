@@ -81,6 +81,22 @@ Used-ring completions raise SPI 16, targeted to CPU 0 by default.
   `HV_REG_PC` by 4 after handling the access.
 - `EC = 0x16` is an AArch64 HVC. For `HVC #0`, dispatch PSCI by `X0`.
   Leave `PC` alone because hardware already placed `PC + 4` in `ELR_EL2`.
+- `hv_vcpu_set_trap_debug_exceptions` routes debug exceptions to the host.
+  `EC = 0x3C` is an AArch64 `BRK` and leaves `PC` at the instruction.
+  `EC = 0x32` is a software-step exception from a lower EL. Arm the step with
+  `MDSCR_EL1.SS` (bit 0) and `CPSR.SS` (bit 21) on the selected vCPU.
+- Unhandled exceptions and unmapped MMIO aborts print a `GuestCrashReport`
+  to stderr with the syndrome, fault IPA, EL1 state, and `X0` through `X30`.
+
+## Guest debugging
+
+`--gdb <port>` starts `GDBStubServer` on IPv4 loopback. Add `--freeze` to
+pause at guest entry. `DebugController` parks active vCPUs on a stop and
+runs register requests on each vCPU's owning thread. Memory requests use
+guest RAM IPAs. Software breakpoints patch aligned AArch64 instructions
+with `BRK #0` and restore the original words on removal or detach.
+
+## PSCI
 
 | Function ID | PSCI call | Result |
 | --- | --- | --- |
