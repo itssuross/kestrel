@@ -389,6 +389,221 @@ final class KestrelBootTests: XCTestCase {
         XCTAssertEqual(sector.prefix(12), Data("KESTREL-BLK!".utf8))
     }
 
+    func testIndirectVirtQueueAndMultiDriveVirtIOBlock() throws {
+        if try runInSignedXCTest(method: String(#function.dropLast(2))) { return }
+
+        let rwStorage = MemoryBlockStorage(data: Data(count: 8 * 512))
+        let seed = Data("SEED-ISO-OK!".utf8)
+        var roDisk = Data(count: 8 * 512)
+        roDisk.replaceSubrange(0..<seed.count, with: seed)
+        let roStorage = MemoryBlockStorage(data: roDisk, readOnly: true)
+        let message = "INDIRECT+MULTIDRIVE OK"
+        let guest = """
+        Lstart:
+            adr x0, Lvectors
+            msr VBAR_EL1, x0
+            isb
+            mov x20, #0x08010000
+            adr x21, LirqSeen
+            mov x1, #0x08000000
+            mov w0, #1
+            str w0, [x1]
+            mov w2, #((1 << 16) | (1 << 18))
+            str w2, [x1, #0x104]
+            mov w2, #0xf0
+            str w2, [x20, #4]
+            str w0, [x20]
+            msr DAIFClr, #2
+
+            mov x19, #0x0a000000
+            adr x22, LwriteAvail
+            adr x23, LwriteUsed
+            adr x24, LwriteStatus
+            mov w25, #48
+            mov w26, #1
+            mov w27, #0
+            adr x28, LwriteDesc
+            bl Lsubmit
+
+            add x19, x19, #2, lsl #12
+            adr x22, LreadAvail
+            adr x23, LreadUsed
+            adr x24, LreadStatus
+            mov w25, #50
+            mov w26, #513
+            mov w27, #1
+            adr x28, LreadDesc
+            bl Lsubmit
+
+            adr x1, LreadData
+            adr x2, Lseed
+            mov w3, #\(seed.count)
+        Lcompare:
+            ldrb w4, [x1], #1
+            ldrb w5, [x2], #1
+            cmp w4, w5
+            b.ne Lfailure
+            subs w3, w3, #1
+            b.ne Lcompare
+            b Lsuccess
+
+        Lsubmit:
+            str wzr, [x19, #0x70]
+            mov w0, #1
+            str w0, [x19, #0x70]
+            mov w0, #3
+            str w0, [x19, #0x70]
+            str wzr, [x19, #0x14]
+            ldr w0, [x19, #0x10]
+            tbz w0, #28, Lfailure
+            ubfx w0, w0, #5, #1
+            cmp w0, w27
+            b.ne Lfailure
+            str wzr, [x19, #0x24]
+            mov w0, #(1 << 28)
+            str w0, [x19, #0x20]
+            mov w0, #1
+            str w0, [x19, #0x14]
+            ldr w1, [x19, #0x10]
+            tbz w1, #0, Lfailure
+            str w0, [x19, #0x24]
+            str w0, [x19, #0x20]
+            mov w0, #11
+            str w0, [x19, #0x70]
+            ldr w1, [x19, #0x70]
+            cmp w1, w0
+            b.ne Lfailure
+
+            str wzr, [x19, #0x30]
+            mov w0, #1
+            str w0, [x19, #0x38]
+            str w28, [x19, #0x80]
+            str w22, [x19, #0x90]
+            str w23, [x19, #0xa0]
+            str w0, [x19, #0x44]
+            mov w1, #15
+            str w1, [x19, #0x70]
+
+            str wzr, [x21]
+            dmb oshst
+            strh w0, [x22, #2]
+            dsb oshst
+            str wzr, [x19, #0x50]
+            mov w1, #0x100000
+        LwaitIRQ:
+            ldr w0, [x21]
+            cmp w0, w25
+            b.eq Lcompleted
+            subs w1, w1, #1
+            b.ne LwaitIRQ
+            b Lfailure
+        Lcompleted:
+            ldrh w0, [x23, #2]
+            cmp w0, #1
+            b.ne Lfailure
+            dmb oshld
+            ldr w0, [x23, #4]
+            cbnz w0, Lfailure
+            ldr w0, [x23, #8]
+            cmp w0, w26
+            b.ne Lfailure
+            ldrb w0, [x24]
+            cbnz w0, Lfailure
+            ret
+
+            .balign 2048
+        Lvectors:
+            .space 0x280
+            ldr w16, [x20, #0x0c]
+            cmp w16, w25
+            b.ne Lfailure
+            ldr w17, [x19, #0x60]
+            cmp w17, #1
+            b.ne Lfailure
+            str w17, [x19, #0x64]
+            str w16, [x20, #0x10]
+            str w16, [x21]
+            eret
+            .space 0x800 - (. - Lvectors)
+
+        LwriteDesc:
+            .quad 0x40080000 + (LwriteIndirect - Lstart)
+            .long 48
+            .short 4, 0
+        LreadDesc:
+            .quad 0x40080000 + (LreadIndirect - Lstart)
+            .long 64
+            .short 4, 0
+        LwriteIndirect:
+            .quad 0x40080000 + (LwriteHeader - Lstart)
+            .long 16
+            .short 1, 1
+            .quad 0x40080000 + (LwriteData - Lstart)
+            .long 512
+            .short 1, 2
+            .quad 0x40080000 + (LwriteStatus - Lstart)
+            .long 1
+            .short 2, 0
+        LreadIndirect:
+            .quad 0x40080000 + (LreadHeader - Lstart)
+            .long 8
+            .short 1, 1
+            .quad 0x40080000 + (LreadHeader - Lstart) + 8
+            .long 8
+            .short 1, 2
+            .quad 0x40080000 + (LreadData - Lstart)
+            .long 8
+            .short 3, 3
+            .quad 0x40080000 + (LreadData - Lstart) + 8
+            .long 505
+            .short 2, 0
+        LwriteAvail:
+            .short 0, 0, 0
+        LreadAvail:
+            .short 0, 0, 0
+        LwriteUsed:
+            .space 12
+        LreadUsed:
+            .space 12
+        LirqSeen:
+            .long 0
+            .balign 8
+        LwriteHeader:
+            .long 1, 0
+            .quad 1
+        LreadHeader:
+            .long 0, 0
+            .quad 0
+        LwriteData:
+            .ascii "INDIRECT-VQ-OK!"
+            .space 512 - (. - LwriteData)
+        LwriteStatus:
+            .byte 0xff
+        LreadData:
+            .fill 512, 1, 0xff
+        LreadStatus:
+            .byte 0xff
+        Lseed:
+            .ascii "SEED-ISO-OK!"
+            .balign 4
+        """
+        let capture = UARTCapture()
+        let vm = try VirtualMachine(
+            ramSizeBytes: 64 * 1024 * 1024, blockStorages: [rwStorage, roStorage], uartSink: capture.append
+        )
+        try vm.loadKernel(assembleGuest(guest, message: message))
+        XCTAssertEqual(try vm.run(), .systemOff)
+        XCTAssertEqual(capture.text, message + "\n")
+        let marker = Data("INDIRECT-VQ-OK!".utf8)
+        let sector = try rwStorage.readSectors(startSector: 1, count: 1)
+        XCTAssertEqual(sector.prefix(marker.count), marker)
+
+        let dtb = try vm.readGuestBytes(atIPA: vm.dtbIPA, count: 0x10000)
+        for node in ["virtio_mmio@a000000", "virtio_mmio@a001000", "virtio_mmio@a002000"] {
+            XCTAssertNotNil(dtb.range(of: Data((node + "\0").utf8)), node)
+        }
+    }
+
     func testPL011UARTRXAndSPI1IRQ() throws {
         if try runInSignedXCTest(method: String(#function.dropLast(2))) { return }
         let guest = """
