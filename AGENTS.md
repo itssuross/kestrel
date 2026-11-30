@@ -13,20 +13,22 @@ generated XCTest bundle (`.build/debug/KestrelPackageTests.xctest` or
 `.build/debug/KestrelTests.xctest`) with `Kestrel.entitlements`.
 It supplies a signed local XCTest runner to the boot test through
 `swift test --skip-build`. Never run bare `swift test` without signing.
-Require zero compiler warnings. Keep restricted entitlements, including
-`com.apple.vm.networking`, out of `Kestrel.entitlements` so ad-hoc signed
-binaries launch.
+Require zero compiler warnings. Keep `Kestrel.entitlements` limited to
+`com.apple.security.hypervisor` so ad-hoc signed binaries launch.
 
 ## Guest physical memory map
 
-The layout follows QEMU `virt` for GICv2, UART0, and RAM.
+The layout follows QEMU `virt`.
 
 | Address or register | Purpose or initial value |
 | --- | --- |
+| `0x0000_0000` | PFlash bank 0, 64 MiB read-only firmware XIP and boot entry with `--bios` |
+| `0x0400_0000` | PFlash bank 1, 64 MiB read/write NVRAM with optional `--nvram` backing file |
 | `0x0800_0000` | GICv2 distributor, size `0x10000` |
 | `0x0801_0000` | GICv2 CPU interface, size `0x10000` |
 | `0x0900_0000` | PL011UART RX/TX, size `0x1000`, RX SPI 1 (INTID 33) |
 | `0x0901_0000` | PL031RTC, size `0x1000`, SPI 2 reserved (INTID 34) |
+| `0x0903_0000` | PL061GPIO, size `0x1000`, SPI 7 (INTID 39), power button on pin 3 |
 | `0x0a00_0000` | VirtIO-MMIO v2 block slot 0, size `0x1000`, SPI 16 (INTID 48) |
 | `0x0a00_1000` | VirtIORNGDevice, size `0x1000`, SPI 17 (INTID 49) |
 | `0x0a00_2000`–`0x0a00_8000` | Block slots 1–7, stride and size `0x1000`, SPIs 18–24 (INTIDs 50–56) |
@@ -47,6 +49,11 @@ zero), zero-fills BSS, and enters at `e_entry`. The Linux ARM64 `Image` has
 a 64-byte header with `ARM\x64` magic at offset `0x38`. It loads at RAM
 base plus `text_offset` (`0x80000` if zero) and zero-fills any remaining
 bytes up to `image_size`. Other images load as raw binaries.
+
+Firmware boot keeps the entry at bank 0 when a kernel is also loaded into
+RAM. Stores to bank 0 trap and are discarded. The VM flushes a configured
+NVRAM file atomically when `run` ends. The FDT exposes both banks in
+`/flash@0` during firmware boot.
 
 The VM reserves the top 64 KiB of RAM for the generated FDT v17 blob and
 64 KiB per vCPU below it for descending stacks. CPU i starts with
@@ -70,6 +77,9 @@ requests a virtual timer unmask on the owning thread before its next run.
 
 `PL011UART` buffers up to 4096 RX bytes. Pending unmasked RX raises SPI 1.
 `PL031RTC` exposes Unix time in seconds with a guest-adjustable offset.
+`PL061GPIO` signals the power button through pin 3 and is described by
+`/pl061@9030000` and `/gpio-keys/poweroff`. In an interactive terminal,
+`Ctrl-A p` latches the pin interrupt for guest handling.
 `VirtIORNGDevice` fills writable buffers with entropy on a queue of up to 64
 descriptors. VirtIO-Blk supports up to eight drives in attachment order.
 Each drive has a queue of up to 256 descriptors and uses 512-byte sectors.
