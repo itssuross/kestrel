@@ -587,10 +587,105 @@ final class KestrelBootTests: XCTestCase {
         try bootGuest(guest, cpuCount: 1, message: "RNG+RTC OK")
     }
 
+    func testLinuxARM64ImageHeaderInitrdAndBootargs() throws {
+        if try runInSignedXCTest(method: String(#function.dropLast(2))) { return }
+
+        let cpuCount = 2
+        let capture = UARTCapture()
+        let vm = try VirtualMachine(cpuCount: cpuCount, uartSink: capture.append)
+        let initrdStartIPA = vm.dtbIPA - UInt64(cpuCount) * 0x10000 - 4096
+        let initrdMagic = "KESTREL-INITRD!"
+        let initrd = Data((initrdMagic + "\n").utf8)
+        let bootargs = "console=ttyAMA0 rdinit=/init"
+        let message = "LINUX IMAGE+INITRD OK"
+        let guest = """
+            fmov d0, xzr
+            adr x4, LimageEnd
+            ldr w4, [x4]
+            cbnz w4, Lfailure
+
+            ldr x5, LinitrdAddress
+            adr x6, LinitrdMagic
+            ldp x7, x8, [x5]
+            ldp x9, x10, [x6]
+            cmp x7, x9
+            ccmp x8, x10, #0, eq
+            b.ne Lfailure
+
+            ldr w4, [x0, #4]
+            rev w4, w4
+            subs w4, w4, #\(bootargs.utf8.count + 1)
+            b.lo Lfailure
+            add x4, x0, x4
+            adr x6, Lbootargs
+        Lscan:
+            cmp x0, x4
+            b.hi Lfailure
+            mov x7, x0
+            mov x8, x6
+        Lcompare:
+            ldrb w9, [x7], #1
+            ldrb w10, [x8], #1
+            cmp w9, w10
+            b.ne Lnext
+            cbnz w10, Lcompare
+            b Lsuccess
+        Lnext:
+            add x0, x0, #1
+            b Lscan
+            .balign 8
+        LinitrdAddress:
+            .quad \(initrdStartIPA)
+        LinitrdMagic:
+            .ascii "\(initrdMagic)\\n"
+        Lbootargs:
+            .asciz "\(bootargs)"
+            .balign 4
+        """
+        let payload = try assembleGuest(guest, message: message)
+        let loadIPA: UInt64 = 0x4008_0000
+        let bssSize = 512
+        let imageSize = UInt64(64 + payload.count + bssSize)
+        var image = Data()
+        appendLittleEndian(UInt32(0x1400_0010), to: &image)
+        appendLittleEndian(UInt32(0), to: &image)
+        appendLittleEndian(UInt64(0x0008_0000), to: &image)
+        appendLittleEndian(imageSize, to: &image)
+        image.append(Data(repeating: 0, count: 0x38 - image.count))
+        appendLittleEndian(UInt32(0x644d_5241), to: &image)
+        appendLittleEndian(UInt32(0), to: &image)
+        image.append(payload)
+
+        let bssIPA = loadIPA + UInt64(image.count)
+        try vm.loadKernel(Data(repeating: 0xff, count: bssSize), atIPA: bssIPA)
+        let loaded = try vm.loadKernel(image)
+        XCTAssertEqual(loaded.format, .linuxImage)
+        XCTAssertEqual(loaded.entryPoint, loadIPA)
+        XCTAssertEqual(loaded.endIPA, loadIPA + imageSize)
+        XCTAssertEqual(try vm.readGuestBytes(atIPA: bssIPA, count: bssSize), Data(repeating: 0, count: bssSize))
+        let initrdRange = try vm.loadInitrd(initrd)
+        XCTAssertEqual(initrdRange, initrdStartIPA..<(initrdStartIPA + UInt64(initrd.count)))
+        vm.bootargs = bootargs
+        XCTAssertEqual(try vm.run(), .systemOff)
+        XCTAssertEqual(capture.text, message + "\n")
+    }
+
     private func bootGuest(
         _ program: String, cpuCount: Int, message: String, blockStorage: (any BlockStorage)? = nil,
         beforeRun: ((VirtualMachine) -> Void)? = nil
     ) throws {
+        let image = try assembleGuest(program, message: message)
+        let capture = UARTCapture()
+        let vm = try VirtualMachine(
+            ramSizeBytes: 64 * 1024 * 1024, cpuCount: cpuCount, blockStorage: blockStorage, uartSink: capture.append
+        )
+        try vm.loadKernel(image)
+        beforeRun?(vm)
+        XCTAssertEqual(try vm.run(), .systemOff)
+        XCTAssertEqual(capture.text, message + "\n")
+    }
+
+    private func assembleGuest(_ program: String, message: String) throws -> Data {
         let source = program + """
 
         Lfailure:
@@ -611,6 +706,8 @@ final class KestrelBootTests: XCTestCase {
             hvc #0
         Lmessage:
             .asciz "\(message)\\n"
+            .balign 4, 0
+        LimageEnd:
         """
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
@@ -626,17 +723,13 @@ final class KestrelBootTests: XCTestCase {
             tool.arguments = arguments
             try tool.run()
             tool.waitUntilExit()
-            guard tool.terminationStatus == 0 else { return XCTFail("Guest assembly failed with \(arguments[0])") }
+            guard tool.terminationStatus == 0 else {
+                throw CocoaError(.executableLoad, userInfo: [
+                    NSLocalizedDescriptionKey: "Guest assembly failed with \(arguments[0])",
+                ])
+            }
         }
-        let image = try Data(contentsOf: directory.appendingPathComponent("guest.bin"))
-        let capture = UARTCapture()
-        let vm = try VirtualMachine(
-            ramSizeBytes: 64 * 1024 * 1024, cpuCount: cpuCount, blockStorage: blockStorage, uartSink: capture.append
-        )
-        try vm.loadKernel(image)
-        beforeRun?(vm)
-        XCTAssertEqual(try vm.run(), .systemOff)
-        XCTAssertEqual(capture.text, message + "\n")
+        return try Data(contentsOf: directory.appendingPathComponent("guest.bin"))
     }
 
     private func makeELFImage(_ payload: Data, loadIPA: UInt64, bssSize: Int) -> Data {
