@@ -12,7 +12,10 @@ public enum DeviceTreeBuilder {
         uartBase: UInt64 = PL011UART.defaultBaseAddress,
         uartSize: UInt64 = PL011UART.defaultSize,
         cpuCount: Int = 1,
-        hasVirtIOBlock: Bool = false
+        hasVirtIOBlock: Bool = false,
+        bootargs: String? = nil,
+        initrdRange: Range<UInt64>? = nil,
+        kaslrSeed: UInt64 = 0
     ) -> Data {
         precondition((1...8).contains(cpuCount))
         let uartNode = "pl011@\(String(uartBase, radix: 16))"
@@ -26,6 +29,14 @@ public enum DeviceTreeBuilder {
 
         tree.beginNode("chosen")
         tree.property("stdout-path", "/\(uartNode)")
+        if let bootargs, !bootargs.isEmpty {
+            tree.property("bootargs", bootargs)
+        }
+        if let initrdRange {
+            tree.property("linux,initrd-start", cells(initrdRange.lowerBound))
+            tree.property("linux,initrd-end", cells(initrdRange.upperBound))
+        }
+        tree.property("kaslr-seed", cells(kaslrSeed))
         tree.endNode()
 
         tree.beginNode("cpus")
