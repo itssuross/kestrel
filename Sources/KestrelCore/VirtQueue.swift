@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import os
 
 public struct VirtQueueBuffer: Sendable {
     public let address: UInt64
@@ -29,7 +30,7 @@ public final class VirtQueue: @unchecked Sendable {
         var lastAvailIdx: UInt16 = 0
     }
 
-    private let lock = NSLock()
+    private let lock = OSAllocatedUnfairLock()
     private var state = State()
 
     public init(queueNumMax: UInt32) {
@@ -73,7 +74,7 @@ public final class VirtQueue: @unchecked Sendable {
     }
 
     func popAvailableChain(memory: GuestMemory, allowIndirect: Bool) throws -> VirtQueueChain? {
-        try lock.withLock {
+        try lock.withLockUnchecked {
             guard state.ready, state.queueNum > 0 else { return nil }
             let count = UInt16(state.queueNum)
             _ = try memory.checkedOffset(ipa: state.driverAddr, count: 4 + Int(count) * 2)
@@ -129,7 +130,7 @@ public final class VirtQueue: @unchecked Sendable {
     }
 
     public func pushUsed(headIndex: UInt16, bytesWritten: UInt32, memory: GuestMemory) throws {
-        try lock.withLock {
+        try lock.withLockUnchecked {
             guard state.ready, state.queueNum > 0 else { throw POSIXError(.EINVAL) }
             let count = UInt16(state.queueNum)
             _ = try memory.checkedOffset(ipa: state.deviceAddr, count: 4 + Int(count) * 8)
@@ -139,6 +140,84 @@ public final class VirtQueue: @unchecked Sendable {
             try memory.writeUInt32(bytesWritten, atIPA: entry + 4)
             OSMemoryBarrier()
             try memory.writeUInt16(usedIdx &+ 1, atIPA: state.deviceAddr + 2)
+        }
+    }
+}
+
+public final class VirtIOMMIOTransport: Sendable {
+    private struct Registers: Sendable {
+        var deviceFeaturesSel: UInt32 = 0
+        var driverFeaturesSel: UInt32 = 0
+        var driverFeatures: [UInt32] = [0, 0]
+        var queueSel: UInt32 = 0
+        var interruptStatus: UInt32 = 0
+        var status: UInt32 = 0
+    }
+
+    private let registers = OSAllocatedUnfairLock(initialState: Registers())
+    private let queues: [VirtQueue]
+    private let features: UInt32
+    private let configGeneration: UInt32 = 0
+
+    init(queues: [VirtQueue], features: UInt32) {
+        self.queues = queues
+        self.features = features
+    }
+
+    var driverReady: Bool { registers.withLock { $0.status & 0xcc == 0x0c } }
+    var allowIndirect: Bool { registers.withLock { $0.driverFeatures[0] & VirtQueue.featureIndirectDesc != 0 } }
+
+    func signalUsed() { registers.withLock { $0.interruptStatus |= 1 } }
+
+    func signalFailure() {
+        registers.withLock {
+            $0.status |= 0x40 // DEVICE_NEEDS_RESET
+            $0.interruptStatus |= 2
+        }
+    }
+
+    private func queue(_ selector: UInt32) -> VirtQueue? {
+        queues.indices.contains(Int(selector)) ? queues[Int(selector)] : nil
+    }
+
+    func read(offset: UInt64) -> UInt64 {
+        registers.withLock { state in
+            switch offset {
+            case 0x010:
+                switch state.deviceFeaturesSel {
+                case 0: return UInt64(features)
+                case 1: return 1 // VIRTIO_F_VERSION_1
+                default: return 0
+                }
+            case 0x034: return UInt64(queue(state.queueSel)?.queueNumMax ?? 0)
+            case 0x044: return queue(state.queueSel)?.ready == true ? 1 : 0
+            case 0x060: return UInt64(state.interruptStatus)
+            case 0x070: return UInt64(state.status)
+            case 0x0fc: return UInt64(configGeneration)
+            default: return 0
+            }
+        }
+    }
+
+    func write(offset: UInt64, value: UInt32) {
+        registers.withLock { state in
+            switch offset {
+            case 0x014: state.deviceFeaturesSel = value
+            case 0x020:
+                if state.driverFeaturesSel < 2 { state.driverFeatures[Int(state.driverFeaturesSel)] = value }
+            case 0x024: state.driverFeaturesSel = value
+            case 0x030: state.queueSel = value
+            case 0x064: state.interruptStatus &= ~value
+            case 0x070 where value == 0:
+                state = Registers()
+                for queue in queues { queue.reset() }
+            case 0x070:
+                state.status = value | (state.status & 0x40)
+                if state.driverFeatures[1] != 1 || state.driverFeatures[0] & ~features != 0 {
+                    state.status &= ~8 // FEATURES_OK
+                }
+            default: queue(state.queueSel)?.configure(offset: offset, value: value)
+            }
         }
     }
 }
