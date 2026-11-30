@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import XCTest
 @testable import KestrelCore
@@ -670,6 +671,85 @@ final class KestrelBootTests: XCTestCase {
         XCTAssertEqual(capture.text, message + "\n")
     }
 
+    func testGDBStubSoftwareBreakpointSingleStepAndMemoryInspection() throws {
+        if try runInSignedXCTest(method: String(#function.dropLast(2))) { return }
+
+        let instructions: [UInt32] = [
+            0xD280_0544, 0x9100_0484, 0x9100_0884, 0xF100_B49F, 0x5400_0161,
+            0xD2A1_2001, 0x1000_0182, 0x3840_1443, 0x3400_0063, 0x3900_0023, 0x17FF_FFFD,
+            0xD280_0100, 0xF2B0_8000, 0xD400_0002, 0xD503_201F,
+            0xD280_0120, 0xF2B0_8000, 0xD400_0002,
+        ]
+        let message = "GDB STEP OK\n"
+        var image = Data()
+        for instruction in instructions {
+            appendLittleEndian(instruction, to: &image)
+        }
+        image.append(contentsOf: message.utf8)
+        image.append(0)
+        let capture = UARTCapture()
+        let vm = try VirtualMachine(uartSink: capture.append)
+        try vm.loadKernel(image)
+        let port = try vm.enableGDBStub(port: 0, freezeOnStart: true)
+        let exited = expectation(description: "GDB guest exits")
+        Thread.detachNewThread {
+            defer { exited.fulfill() }
+            do {
+                let status = try vm.run()
+                XCTAssertEqual(status, .systemOff)
+            } catch {
+                XCTFail("Guest run failed: \(error)")
+            }
+        }
+        defer {
+            vm.requestShutdown()
+            wait(for: [exited], timeout: 5)
+        }
+
+        let rsp = try RSPTestClient(port: port)
+        XCTAssertEqual(try rsp.exchange("?"), "T05swbreak:;thread:01;")
+        XCTAssertEqual(
+            try rsp.exchange("qSupported:multiprocess+"),
+            "PacketSize=4096;swbreak+;qXfer:features:read+;QStartNoAckMode+;vContSupported+"
+        )
+        XCTAssertTrue(try rsp.exchange("qXfer:features:read:target.xml:0,1000").contains("aarch64"))
+        XCTAssertEqual(try rsp.exchange("qfThreadInfo"), "m1")
+        XCTAssertEqual(try rsp.exchange("qsThreadInfo"), "l")
+        XCTAssertEqual(try rsp.exchange("Hg1"), "OK")
+        XCTAssertEqual(try rsp.exchange("Z0,40080004,4"), "OK")
+        XCTAssertEqual(try rsp.exchange("m40080004,4"), "000020d4")
+        XCTAssertEqual(try rsp.exchange("m3fffffff,1"), "E14")
+        XCTAssertEqual(try rsp.exchange("M40090000,3:012345"), "OK")
+        XCTAssertEqual(try rsp.exchange("m40090000,3"), "012345")
+
+        XCTAssertEqual(try rsp.exchange("c"), "T05swbreak:;thread:01;")
+        let breakpointRegisters = try rsp.exchange("g")
+        assertGDBRegisters(breakpointRegisters, x4: "2a00000000000000", pc: "0400084000000000")
+        XCTAssertEqual(try rsp.exchange("G" + breakpointRegisters), "OK")
+        XCTAssertEqual(try rsp.exchange("P5=2301000000000000"), "OK")
+        XCTAssertEqual(try rsp.exchange("p5"), "2301000000000000")
+        XCTAssertEqual(try rsp.exchange("z0,40080004,4"), "OK")
+        XCTAssertEqual(try rsp.exchange("m40080004,4"), "84040091")
+        XCTAssertEqual(try rsp.exchange("QStartNoAckMode"), "OK")
+        rsp.acknowledge = false
+
+        XCTAssertEqual(try rsp.exchange("s"), "T05thread:01;")
+        assertGDBRegisters(try rsp.exchange("g"), x4: "2b00000000000000", pc: "0800084000000000")
+        XCTAssertEqual(try rsp.exchange("s"), "T05thread:01;")
+        assertGDBRegisters(try rsp.exchange("g"), x4: "2d00000000000000", pc: "0c00084000000000")
+
+        XCTAssertEqual(try rsp.exchange("c"), "W00")
+        XCTAssertEqual(capture.text, message)
+    }
+
+    private func assertGDBRegisters(_ packet: String, x4: String, pc: String) {
+        let bytes = Array(packet.utf8)
+        XCTAssertEqual(bytes.count, 536)
+        guard bytes.count == 536 else { return }
+        XCTAssertEqual(String(decoding: bytes[64..<80], as: UTF8.self), x4)
+        XCTAssertEqual(String(decoding: bytes[512..<528], as: UTF8.self), pc)
+    }
+
     private func bootGuest(
         _ program: String, cpuCount: Int, message: String, blockStorage: (any BlockStorage)? = nil,
         beforeRun: ((VirtualMachine) -> Void)? = nil
@@ -804,5 +884,80 @@ private final class UARTCapture: @unchecked Sendable {
 
     var text: String {
         lock.withLock { String(decoding: bytes, as: UTF8.self) }
+    }
+}
+
+private final class RSPTestClient {
+    private let socket: Int32
+    var acknowledge = true
+
+    init(port: UInt16) throws {
+        socket = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+        guard socket >= 0 else { throw Self.socketError() }
+        do {
+            var timeout = timeval(tv_sec: 5, tv_usec: 0)
+            var enabled: Int32 = 1
+            guard setsockopt(socket, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size)) == 0,
+                  setsockopt(socket, SOL_SOCKET, SO_NOSIGPIPE, &enabled, socklen_t(MemoryLayout<Int32>.size)) == 0 else {
+                throw Self.socketError()
+            }
+            var address = sockaddr_in()
+            address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+            address.sin_family = sa_family_t(AF_INET)
+            address.sin_port = port.bigEndian
+            address.sin_addr.s_addr = in_addr_t(INADDR_LOOPBACK).bigEndian
+            // SAFETY: sockaddr_in contains the complete AF_INET address passed to connect.
+            let connected = withUnsafePointer(to: &address) { pointer in
+                pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    connect(socket, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+                }
+            }
+            guard connected == 0 else { throw Self.socketError() }
+        } catch {
+            Darwin.close(socket)
+            throw error
+        }
+    }
+
+    deinit { Darwin.close(socket) }
+
+    func exchange(_ packet: String) throws -> String {
+        let checksum = packet.utf8.reduce(0, &+)
+        try write("$" + packet + String(format: "#%02x", checksum))
+        if acknowledge { XCTAssertEqual(try readByte(), 0x2B, packet) }
+        XCTAssertEqual(try readByte(), 0x24, packet)
+        var payload: [UInt8] = []
+        while true {
+            let byte = try readByte()
+            if byte == 0x23 { break }
+            payload.append(byte)
+        }
+        let digits = String(decoding: [try readByte(), try readByte()], as: UTF8.self)
+        XCTAssertEqual(UInt8(digits, radix: 16), payload.reduce(0, &+), packet)
+        if acknowledge { try write("+") }
+        return String(decoding: payload, as: UTF8.self)
+    }
+
+    private func readByte() throws -> UInt8 {
+        var byte: UInt8 = 0
+        let count = recv(socket, &byte, 1, 0)
+        guard count == 1 else { throw count == 0 ? POSIXError(.ECONNRESET) : Self.socketError() }
+        return byte
+    }
+
+    private func write(_ string: String) throws {
+        // SAFETY: The UTF-8 buffer covers every byte passed to send.
+        try Array(string.utf8).withUnsafeBytes { buffer in
+            var offset = 0
+            while offset < buffer.count {
+                let count = send(socket, buffer.baseAddress?.advanced(by: offset), buffer.count - offset, 0)
+                guard count > 0 else { throw Self.socketError() }
+                offset += count
+            }
+        }
+    }
+
+    private static func socketError() -> POSIXError {
+        POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
     }
 }
