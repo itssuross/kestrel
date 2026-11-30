@@ -388,8 +388,208 @@ final class KestrelBootTests: XCTestCase {
         XCTAssertEqual(sector.prefix(12), Data("KESTREL-BLK!".utf8))
     }
 
+    func testPL011UARTRXAndSPI1IRQ() throws {
+        if try runInSignedXCTest(method: String(#function.dropLast(2))) { return }
+        let guest = """
+            adr x0, Lvectors
+            msr VBAR_EL1, x0
+            isb
+            mov x19, #0x09000000
+            mov x20, #0x08010000
+            adr x21, LreceivedNewline
+            mov x0, #0x08000000
+            mov w1, #1
+            str w1, [x0]
+            mov w2, #(1 << 1)
+            str w2, [x0, #0x104]
+            mov w2, #0xf0
+            str w2, [x20, #4]
+            str w1, [x20]
+            mov w2, #(1 << 4)
+            str w2, [x19, #0x38]
+            msr DAIFClr, #2
+            mov w1, #0x4000
+        Lwait:
+            ldr w0, [x21]
+            cbnz w0, Loff
+            wfi
+            subs w1, w1, #1
+            b.ne Lwait
+            b Lfailure
+
+        LreceivedNewline:
+            .long 0
+            .balign 2048
+        Lvectors:
+            .space 0x280
+            ldr w16, [x20, #0x0c]
+            cmp w16, #33
+            b.ne Lfailure
+        Ldrain:
+            ldr w17, [x19, #0x18]
+            tbnz w17, #4, Lack
+            ldrb w17, [x19]
+            strb w17, [x19]
+            cmp w17, #10
+            b.ne Ldrain
+            mov w17, #1
+            str w17, [x21]
+            b Ldrain
+        Lack:
+            mov w17, #0x7ff
+            str w17, [x19, #0x44]
+            str w16, [x20, #0x10]
+            eret
+            .space 0x800 - (. - Lvectors)
+        """
+        try bootGuest(guest, cpuCount: 1, message: "PING") { vm in
+            Thread.detachNewThread {
+                Thread.sleep(forTimeInterval: 0.020)
+                vm.uart.pushRXBytes(Array("PING\n".utf8))
+            }
+        }
+    }
+
+    func testVirtIORNGAndPL031RTC() throws {
+        if try runInSignedXCTest(method: String(#function.dropLast(2))) { return }
+        let guest = """
+            mov x0, #0x09010000
+            ldr w1, [x0]
+            movz w2, #0xf100
+            movk w2, #0x6553, lsl #16
+            cmp w1, w2
+            b.ls Lfailure
+
+            movz x19, #0x1000
+            movk x19, #0x0a00, lsl #16
+            ldr w0, [x19]
+            movz w1, #0x6976
+            movk w1, #0x7472, lsl #16
+            cmp w0, w1
+            b.ne Lfailure
+            ldr w0, [x19, #4]
+            cmp w0, #2
+            b.ne Lfailure
+            ldr w0, [x19, #8]
+            cmp w0, #4
+            b.ne Lfailure
+
+            adr x0, Lvectors
+            msr VBAR_EL1, x0
+            isb
+            mov x20, #0x08010000
+            adr x21, LirqSeen
+            mov x0, #0x08000000
+            mov w1, #1
+            str w1, [x0]
+            mov w2, #(1 << 17)
+            str w2, [x0, #0x104]
+            mov w2, #0xf0
+            str w2, [x20, #4]
+            str w1, [x20]
+            msr DAIFClr, #2
+
+            str wzr, [x19, #0x70]
+            mov w0, #1
+            str w0, [x19, #0x70]
+            mov w1, #3
+            str w1, [x19, #0x70]
+            str w0, [x19, #0x14]
+            ldr w1, [x19, #0x10]
+            cmp w1, w0
+            b.ne Lfailure
+            str w0, [x19, #0x24]
+            str w0, [x19, #0x20]
+            mov w1, #11
+            str w1, [x19, #0x70]
+            ldr w2, [x19, #0x70]
+            cmp w2, w1
+            b.ne Lfailure
+            str wzr, [x19, #0x30]
+            ldr w1, [x19, #0x34]
+            cmp w1, #64
+            b.ne Lfailure
+            str w0, [x19, #0x38]
+            adr x1, Ldesc
+            str w1, [x19, #0x80]
+            adr x22, Lavail
+            str w22, [x19, #0x90]
+            adr x23, Lused
+            str w23, [x19, #0xa0]
+            str w0, [x19, #0x44]
+            mov w1, #15
+            str w1, [x19, #0x70]
+
+            adr x1, Lentropy
+            adr x2, Ldesc
+            str x1, [x2]
+            dmb oshst
+            strh w0, [x22, #2]
+            dsb oshst
+            str wzr, [x19, #0x50]
+            mov w1, #0x100000
+        Lwait:
+            ldr w0, [x21]
+            cbnz w0, Lcompleted
+            subs w1, w1, #1
+            b.ne Lwait
+            b Lfailure
+        Lcompleted:
+            ldrh w0, [x23, #2]
+            cmp w0, #1
+            b.ne Lfailure
+            dmb oshld
+            ldr w0, [x23, #4]
+            cbnz w0, Lfailure
+            ldr w0, [x23, #8]
+            cmp w0, #32
+            b.ne Lfailure
+            ldr w0, [x19, #0x60]
+            cbnz w0, Lfailure
+            adr x1, Lentropy
+            mov w2, #32
+        LcheckEntropy:
+            ldrb w0, [x1], #1
+            cbnz w0, Lsuccess
+            subs w2, w2, #1
+            b.ne LcheckEntropy
+            b Lfailure
+
+            .balign 2048
+        Lvectors:
+            .space 0x280
+            ldr w16, [x20, #0x0c]
+            cmp w16, #49
+            b.ne Lfailure
+            ldr w17, [x19, #0x60]
+            cmp w17, #1
+            b.ne Lfailure
+            str w17, [x19, #0x64]
+            str w16, [x20, #0x10]
+            str w17, [x21]
+            eret
+            .space 0x800 - (. - Lvectors)
+
+        Ldesc:
+            .quad 0
+            .long 32
+            .short 2, 0
+        Lavail:
+            .short 0, 0, 0
+            .balign 4
+        Lused:
+            .space 12
+        LirqSeen:
+            .long 0
+        Lentropy:
+            .space 32
+        """
+        try bootGuest(guest, cpuCount: 1, message: "RNG+RTC OK")
+    }
+
     private func bootGuest(
-        _ program: String, cpuCount: Int, message: String, blockStorage: (any BlockStorage)? = nil
+        _ program: String, cpuCount: Int, message: String, blockStorage: (any BlockStorage)? = nil,
+        beforeRun: ((VirtualMachine) -> Void)? = nil
     ) throws {
         let source = program + """
 
@@ -434,6 +634,7 @@ final class KestrelBootTests: XCTestCase {
             ramSizeBytes: 64 * 1024 * 1024, cpuCount: cpuCount, blockStorage: blockStorage, uartSink: capture.append
         )
         try vm.loadKernel(image)
+        beforeRun?(vm)
         XCTAssertEqual(try vm.run(), .systemOff)
         XCTAssertEqual(capture.text, message + "\n")
     }
