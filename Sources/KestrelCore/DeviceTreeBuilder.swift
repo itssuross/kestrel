@@ -14,6 +14,7 @@ public enum DeviceTreeBuilder {
         cpuCount: Int = 1,
         virtioBlockSlots: [(baseAddress: UInt64, spi: UInt32)] = [],
         hasVirtIONet: Bool = false,
+        hasFlash: Bool = false,
         bootargs: String? = nil,
         initrdRange: Range<UInt64>? = nil,
         kaslrSeed: UInt64 = 0
@@ -58,6 +59,15 @@ public enum DeviceTreeBuilder {
         tree.property("reg", cells(ramBase) + cells(ramSize))
         tree.endNode()
 
+        if hasFlash {
+            let bankSize = cells(UInt64(PFlashDevice.bankSize))
+            tree.beginNode("flash@0")
+            tree.property("compatible", "cfi-flash")
+            tree.property("reg", cells(PFlashDevice.bank0BaseIPA) + bankSize + cells(PFlashDevice.bank1BaseIPA) + bankSize)
+            tree.property("bank-width", [4])
+            tree.endNode()
+        }
+
         tree.beginNode("intc@8000000")
         tree.property("compatible", "arm,cortex-a15-gic")
         tree.property("#interrupt-cells", [3])
@@ -95,6 +105,32 @@ public enum DeviceTreeBuilder {
         tree.property("interrupts", [0, PL031RTC.defaultIRQIntID - 32, 4])
         tree.property("clocks", [apbClock])
         tree.property("clock-names", "apb_pclk")
+        tree.endNode()
+
+        let gpioPhandle: UInt32 = 3
+        let gpioBase = PL061GPIO.defaultBaseAddress
+        tree.beginNode("pl061@\(String(gpioBase, radix: 16))")
+        tree.property("compatible", "arm,pl061\0arm,primecell")
+        tree.property("reg", cells(gpioBase) + cells(PL061GPIO.defaultSize))
+        tree.property("interrupts", [0, PL061GPIO.defaultIRQIntID - 32, 4])
+        tree.property("gpio-controller", [])
+        tree.property("#gpio-cells", [2])
+        tree.property("interrupt-controller", [])
+        tree.property("#interrupt-cells", [2])
+        tree.property("clocks", [apbClock])
+        tree.property("clock-names", "apb_pclk")
+        tree.property("phandle", [gpioPhandle])
+        tree.endNode()
+
+        tree.beginNode("gpio-keys")
+        tree.property("compatible", "gpio-keys")
+        tree.property("#address-cells", [1])
+        tree.property("#size-cells", [0])
+        tree.beginNode("poweroff")
+        tree.property("label", "GPIO Key Poweroff")
+        tree.property("linux,code", [116])
+        tree.property("gpios", [gpioPhandle, UInt32(PL061GPIO.powerButtonPin), 0])
+        tree.endNode()
         tree.endNode()
 
         for (baseAddress, spi) in virtioBlockSlots {
@@ -154,6 +190,7 @@ public enum DeviceTreeBuilder {
         cpuCount: Int = 1,
         hasVirtIOBlock: Bool,
         hasVirtIONet: Bool = false,
+        hasFlash: Bool = false,
         bootargs: String? = nil,
         initrdRange: Range<UInt64>? = nil,
         kaslrSeed: UInt64 = 0
@@ -161,8 +198,8 @@ public enum DeviceTreeBuilder {
         let slots = hasVirtIOBlock ? [(VirtIOBlockDevice.defaultBaseAddress, VirtIOBlockDevice.defaultIRQIntID - 32)] : []
         return buildVirtDTB(
             ramBase: ramBase, ramSize: ramSize, uartBase: uartBase, uartSize: uartSize,
-            cpuCount: cpuCount, virtioBlockSlots: slots, hasVirtIONet: hasVirtIONet, bootargs: bootargs,
-            initrdRange: initrdRange, kaslrSeed: kaslrSeed
+            cpuCount: cpuCount, virtioBlockSlots: slots, hasVirtIONet: hasVirtIONet, hasFlash: hasFlash,
+            bootargs: bootargs, initrdRange: initrdRange, kaslrSeed: kaslrSeed
         )
     }
 
