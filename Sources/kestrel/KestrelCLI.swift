@@ -5,13 +5,15 @@ import KestrelCore
 @main
 struct KestrelCLI {
     private static let bytesPerMiB = 1024 * 1024
-    private static let usage = "Usage: kestrel --kernel <path> [--ram-mb <mb>] [--cpus <count>] [--drive <path> [--drive-readonly]] [--verbose]\n"
+    private static let usage = "Usage: kestrel --kernel <path> [--ram-mb <mb>] [--cpus <count>] [--drive <path> [--drive-readonly]] [--no-stdin] [--verbose]\n"
         + "  --ram-mb <mb>  Guest RAM in MiB (default 64)\n"
         + "  --cpus <count> Number of vCPUs, 1 through 8 (default 1)\n"
         + "  --drive <path> Attach a raw disk image as a VirtIO block device\n"
         + "  --drive-readonly  Open the drive read-only (default read/write)\n"
+        + "  --no-stdin     Disable serial input forwarding\n"
         + "  --verbose      Show image format, entry point, DTB IPA, vCPU count, and drive mode\n"
-        + "  --help         Show this help"
+        + "  --help         Show this help\n"
+        + "Press Ctrl-A then x to exit when stdin is a terminal."
 
     static func main() {
         do {
@@ -21,6 +23,7 @@ struct KestrelCLI {
             var cpuCount = 1
             var drivePath: String?
             var driveReadOnly = false
+            var noStdin = false
             var verbose = false
             while let flag = arguments.popFirst() {
                 switch flag {
@@ -45,6 +48,8 @@ struct KestrelCLI {
                     drivePath = try takeValue(for: flag, from: &arguments)
                 case "--drive-readonly":
                     driveReadOnly = true
+                case "--no-stdin":
+                    noStdin = true
                 case "--verbose":
                     verbose = true
                 default:
@@ -65,7 +70,8 @@ struct KestrelCLI {
                 let diagnostic = "kestrel: format=\(loaded.format.rawValue) entry=0x\(entryPoint) dtb=0x\(dtbIPA) cpus=\(cpuCount)\(drive)\n"
                 try? FileHandle.standardError.write(contentsOf: Data(diagnostic.utf8))
             }
-            switch try vm.run() {
+            let status = try run(vm, forwardStdin: !noStdin)
+            switch status {
             case .systemOff, .systemReset:
                 return
             case .canceled:
@@ -75,6 +81,12 @@ struct KestrelCLI {
             try? FileHandle.standardError.write(contentsOf: Data("kestrel: \(error)\n".utf8))
             exit(EXIT_FAILURE)
         }
+    }
+
+    private static func run(_ vm: VirtualMachine, forwardStdin: Bool) throws -> VMExitStatus {
+        let input = forwardStdin ? try TerminalInputBridge(uart: vm.uart, onEscapeExit: vm.requestShutdown) : nil
+        defer { input?.stop() }
+        return try vm.run()
     }
 
     private static func takeValue(
