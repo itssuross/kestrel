@@ -4,6 +4,7 @@ Kestrel (`itssuross/kestrel`) is a native macOS 26+ hypervisor for Apple Silicon
 (ARM64). Use Swift 6, Apple's Hypervisor.framework and vmnet.framework,
 Foundation, and Darwin.
 Keep `dependencies: []` in Package.swift. Tests use XCTest.
+`--version` and `-V` print `kestrel` and `KestrelVersion.current` without a boot image.
 
 ## Build and test
 
@@ -24,10 +25,11 @@ The layout follows QEMU `virt`.
 | --- | --- |
 | `0x0000_0000` | PFlash bank 0, 64 MiB read-only firmware XIP and boot entry with `--bios` |
 | `0x0400_0000` | PFlash bank 1, 64 MiB read/write NVRAM with optional `--nvram` backing file |
-| `0x0800_0000` | GICv2 distributor, size `0x10000` |
+| `0x0800_0000` | GICv2 distributor (64 KiB) or native GICv3 distributor |
 | `0x0801_0000` | GICv2 CPU interface, size `0x10000` |
+| `0x080A_0000` | Native GICv3 redistributor region, sized by Hypervisor.framework |
 | `0x0900_0000` | PL011UART RX/TX, size `0x1000`, RX SPI 1 (INTID 33) |
-| `0x0901_0000` | PL031RTC, size `0x1000`, SPI 2 reserved (INTID 34) |
+| `0x0901_0000` | PL031RTC, size `0x1000`, alarm on SPI 2 (INTID 34) |
 | `0x0903_0000` | PL061GPIO, size `0x1000`, SPI 7 (INTID 39), power button on pin 3 |
 | `0x0a00_0000` | VirtIO-MMIO v2 block slot 0, size `0x1000`, SPI 16 (INTID 48) |
 | `0x0a00_1000` | VirtIORNGDevice, size `0x1000`, SPI 17 (INTID 49) |
@@ -37,9 +39,9 @@ The layout follows QEMU `virt`.
 | `0x4008_0000` | Default raw kernel load address and entry point |
 | Below the reserved stacks | Optional initrd, starting on a 4 KiB boundary |
 | `dtbIPA` | `ramBase + ramSize - 0x10000`, using the page-aligned size |
-| Boot CPU `X0`, `SP_EL1` | `dtbIPA` |
+| Boot CPU `X0`, `SP_EL1` (EL2h uses `SP_EL2`) | `dtbIPA` |
 | `X1`, `X2`, `X3` | Zero |
-| `CPSR` | `0x3c5`, EL1h with DAIF masked |
+| `CPSR` | `0x3c5` at EL1h (default) or `0x3c9` at EL2h, with DAIF masked |
 | `SCTLR_EL1` | `0x00C5_0838`, RES1 bits set with MMU and caches disabled |
 | `CPACR_EL1` | `0x0030_0000`, FP and Advanced SIMD enabled at EL0 and EL1 |
 
@@ -57,7 +59,7 @@ NVRAM file atomically when `run` ends. The FDT exposes both banks in
 
 The VM reserves the top 64 KiB of RAM for the generated FDT v17 blob and
 64 KiB per vCPU below it for descending stacks. CPU i starts with
-`SP_EL1 = dtbIPA - i * 0x10000`. The initrd fits below the stacks and
+its boot stack at `dtbIPA - i * 0x10000`. The initrd fits below the stacks and
 starts at or above the end of the loaded kernel.
 
 The FDT `/chosen` node includes `stdout-path` and a random 64-bit
@@ -71,9 +73,20 @@ lifetime. Create, configure, inject IRQs, unmask the timer, run, and destroy
 on that OS thread. Cross-thread wakeups use
 `hv_vcpus_exit(&handle, 1)`.
 
-GICv2 banks interrupts 0–31 per CPU and shares SPIs 32–63. A virtual timer
+`--gic 2` (default) uses GICv2. It banks interrupts 0–31 per CPU and shares SPIs 32–63. A virtual timer
 exit sets PPI 27 pending on its CPU. A guest write of 27 to `GICC_EOIR`
 requests a virtual timer unmask on the owning thread before its next run.
+
+`--gic 3` creates `HardwareGICv3` after VM creation and before RAM or vCPUs.
+All vCPUs set `MPIDR_EL1` before the first guest instruction. Secondary
+threads park until PSCI `CPU_ON` supplies their entry and context or the VM
+stops. Device callbacks pulse SPIs with `hv_gic_set_spi`. Guest MMIO that
+clears the interrupt source lowers its line. Redistributors deliver PPI 27.
+
+`--el2` requires `KestrelVersion.isEL2Supported()`. The VM enables guest EL2
+before creation and boots in EL2h with `CPSR = 0x3c9` and `SP_EL2` set.
+The FDT selects the SMC conduit for PSCI at EL2. HVC enters the guest's EL2
+exception vector, where a guest hypervisor can handle nested calls.
 
 `PL011UART` buffers up to 4096 RX bytes. Pending unmasked RX raises SPI 1.
 `PL031RTC` exposes Unix time in seconds with a guest-adjustable offset.
@@ -103,6 +116,7 @@ and advertise `VIRTIO_F_INDIRECT_DESC` (bit 28) for indirect descriptor tables.
   `HV_REG_PC` by 4 after handling the access.
 - `EC = 0x16` is an AArch64 HVC. For `HVC #0`, dispatch PSCI by `X0`.
   Leave `PC` alone because hardware already placed `PC + 4` in `ELR_EL2`.
+- `EC = 0x17` is an AArch64 SMC. In EL2 mode, advance PC by 4 and dispatch PSCI.
 - `hv_vcpu_set_trap_debug_exceptions` routes debug exceptions to the host.
   `EC = 0x3C` is an AArch64 `BRK` and leaves `PC` at the instruction.
   `EC = 0x32` is a software-step exception from a lower EL. Arm the step with
