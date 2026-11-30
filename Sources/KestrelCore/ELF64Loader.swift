@@ -1,4 +1,5 @@
 import Foundation
+import Hypervisor
 
 public enum KernelFormat: String, Sendable {
     case elf64
@@ -115,6 +116,15 @@ public enum ELF64Loader {
                 fileRange: Int(fileOffset)..<Int(fileOffset + fileSize),
                 zeroCount: Int(memorySize - fileSize)
             ))
+        }
+        guard !segments.isEmpty else {
+            throw HypervisorError.framework(code: hv_return_t(HV_BAD_ARGUMENT), context: "ELF has no loadable segments")
+        }
+        guard segments.contains(where: { segment in
+            let size = UInt64(segment.fileRange.count + segment.zeroCount)
+            return (segment.ipa..<(segment.ipa + size)).contains(entryPoint)
+        }) else {
+            throw HypervisorError.memoryOutOfBounds(ipa: entryPoint, count: 1)
         }
         return (entryPoint, segments)
     }
