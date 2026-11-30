@@ -1,7 +1,8 @@
-# Kestrel v0.5.0
+# Kestrel v0.6.0
 
-Kestrel (`itssuross/kestrel`) boots AArch64 ELF64 kernels and raw ARM64 images
-on Apple Silicon. Its Swift 6 runtime uses Apple's Hypervisor.framework for
+Kestrel (`itssuross/kestrel`) boots Linux ARM64 `Image` files, AArch64 ELF64
+kernels, and raw ARM64 images on Apple Silicon. It supports an optional
+initrd and kernel command line. Its Swift 6 runtime uses Apple's Hypervisor.framework for
 guest RAM and multi-core execution. The boot vCPU starts in EL1h and can
 bring up secondary cores through PSCI. Guests have a GICv2 interrupt
 controller, an ARMv8 virtual timer per core, an interactive PL011 serial
@@ -27,14 +28,19 @@ dependencies.
 | `0x0a00_1000` | VirtIO-MMIO v2 entropy transport, size `0x1000` |
 | `0x4000_0000` | Read/write/execute guest RAM |
 | `0x4008_0000` | Default raw kernel load address and entry point |
+| `ramBase + text_offset` | Linux `Image` load address and entry point, with `0x80000` as the default offset |
+| Below the reserved stacks | Optional initrd, starting on a 4 KiB boundary at or above the kernel end |
 | `dtbIPA - cpus * 0x10000` | Start of reserved stacks, 64 KiB per vCPU |
 | `ramBase + ramSize - 0x10000` | FDT blob address (`dtbIPA`) |
 
 UART0 and RAM use QEMU `virt` base addresses. Kestrel reserves the top 64 KiB
 of page-aligned guest RAM for the FDT v17 blob, which describes the CPUs, RAM,
 GICv2, virtual timer, UART, PL031 RTC, VirtIO-RNG, and PSCI interface. Attaching a drive adds
-`/virtio_mmio@a000000` to the FDT. On boot CPU entry, `X0` and `SP_EL1`
-contain `dtbIPA`, and `X1` through `X3` are zero.
+`/virtio_mmio@a000000` to the FDT. The `/chosen` node carries a random
+`kaslr-seed` and, when configured, `bootargs`, `linux,initrd-start`, and
+`linux,initrd-end`. On boot CPU entry, `X0` and `SP_EL1` contain `dtbIPA`,
+`X1` through `X3` are zero, and `CPACR_EL1 = 0x0030_0000` enables FP and
+Advanced SIMD at EL0 and EL1.
 
 | GICv2 interrupt source | INTID | Delivery |
 | --- | --- | --- |
@@ -64,10 +70,14 @@ write, flush, and read, checks each completion interrupt, and compares the
 guest readback with the written sector. The serial test injects and echoes
 host input through a guest IRQ handler. The RNG and RTC test checks the
 clock timestamp, the entropy DMA buffer, and the completion interrupt.
+The Linux `Image` test checks early FP access, BSS zeroing, initrd contents,
+and the kernel command line in the FDT from inside the guest.
 
 ## Run a guest
 
 ```sh
+.build/debug/kestrel --kernel ./Image --ram-mb 256 --initrd ./initramfs.cpio.gz \
+  --append "console=ttyAMA0 rdinit=/init" --verbose
 .build/debug/kestrel --kernel ./kernel.elf --ram-mb 64 --cpus 2 --verbose
 .build/debug/kestrel --kernel ./kernel.bin
 .build/debug/kestrel --kernel ./kernel.elf --drive ./disk.img --verbose
@@ -76,15 +86,21 @@ clock timestamp, the entropy DMA buffer, and the completion interrupt.
 .build/debug/kestrel --help
 ```
 
-Kestrel auto-detects little-endian AArch64 ELF64 images, loads each `PT_LOAD`
-segment at its physical address (or virtual address if the physical address
-is zero), zero-fills BSS, and enters at `e_entry`. Raw images start at
+Kestrel loads each `PT_LOAD` segment in a little-endian AArch64 ELF64 image
+at its physical address (or virtual address if the physical address is
+zero), zero-fills BSS, and enters at `e_entry`. For a Linux ARM64 `Image`,
+it uses the 64-byte header to select the load address and zero-fills from
+the end of the file up to the declared in-memory size. Raw images start at
 `0x4008_0000`.
 
+Use `--initrd` to load an initial ramdisk. The FDT records its inclusive start
+and exclusive end. Pass `--append` as one quoted argument to set
+`/chosen/bootargs`.
+
 Guest RAM defaults to 64 MiB. Use `--cpus` to configure 1–8 vCPUs (default 1).
-With `--verbose`, Kestrel writes the detected format (`elf64` or `rawBinary`),
-entry point, DTB IPA, vCPU count, and attached drive path and mode to stderr
-before boot.
+With `--verbose`, Kestrel writes the detected format (`elf64`, `linuxImage`, or
+`rawBinary`), entry point, DTB IPA, vCPU count, and any configured initrd
+range, bootargs, and drive path and mode to stderr before boot.
 
 UART output goes to stdout. Kestrel forwards stdin to the guest UART by
 default. When stdin is a terminal, Kestrel puts it in raw mode. Press
