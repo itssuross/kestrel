@@ -7,7 +7,10 @@ final class TerminalInputBridge {
     private let lock = NSLock()
     private var savedTermios: termios?
 
-    init(uart: PL011UART, onEscapeExit: @escaping @Sendable () -> Void) throws {
+    init(
+        uart: PL011UART, onEscapeExit: @escaping @Sendable () -> Void,
+        onPowerButton: (@Sendable () -> Void)? = nil
+    ) throws {
         let interactive = isatty(STDIN_FILENO) != 0
         if interactive {
             var saved = termios()
@@ -20,7 +23,9 @@ final class TerminalInputBridge {
         }
 
         thread = Thread {
-            Self.forwardInput(uart: uart, interactive: interactive, onEscapeExit: onEscapeExit)
+            Self.forwardInput(
+                uart: uart, interactive: interactive, onEscapeExit: onEscapeExit, onPowerButton: onPowerButton
+            )
         }
         thread.name = "Kestrel serial input"
         thread.start()
@@ -54,7 +59,8 @@ final class TerminalInputBridge {
     }
 
     private static func forwardInput(
-        uart: PL011UART, interactive: Bool, onEscapeExit: @Sendable () -> Void
+        uart: PL011UART, interactive: Bool, onEscapeExit: @Sendable () -> Void,
+        onPowerButton: (@Sendable () -> Void)?
     ) {
         var descriptor = pollfd(fd: STDIN_FILENO, events: Int16(POLLIN), revents: 0)
         var buffer = [UInt8](repeating: 0, count: 1024)
@@ -84,6 +90,12 @@ final class TerminalInputBridge {
                         uart.pushRXBytes(output)
                         onEscapeExit()
                         return
+                    }
+                    if byte == 0x70 || byte == 0x50 {
+                        uart.pushRXBytes(output)
+                        output.removeAll(keepingCapacity: true)
+                        onPowerButton?()
+                        continue
                     }
                     output.append(0x01)
                     if byte != 0x01 { output.append(byte) }
