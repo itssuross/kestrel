@@ -126,6 +126,10 @@ private struct Execution {
             hv_vcpu_set_sys_reg(vcpu, HV_SYS_REG_SCTLR_EL1, 0x00C5_0838),
             context: "hv_vcpu_set_sys_reg(SCTLR_EL1)"
         )
+        try hvCheck(
+            hv_vcpu_set_sys_reg(vcpu, HV_SYS_REG_CPACR_EL1, 0x0030_0000),
+            context: "hv_vcpu_set_sys_reg(CPACR_EL1)"
+        )
     }
 
     private func getX(_ index: Int) throws(HypervisorError) -> UInt64 {
