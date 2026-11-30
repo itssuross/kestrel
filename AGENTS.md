@@ -28,18 +28,31 @@ The layout follows QEMU `virt` for GICv2, UART0, and RAM.
 | `0x0a00_1000` | VirtIORNGDevice, size `0x1000`, SPI 17 (INTID 49) |
 | `0x4000_0000` | Guest RAM base, mapped with `HV_MEMORY_READ \| HV_MEMORY_WRITE \| HV_MEMORY_EXEC` |
 | `0x4008_0000` | Default raw kernel load address and entry point |
+| Below the reserved stacks | Optional initrd, starting on a 4 KiB boundary |
 | `dtbIPA` | `ramBase + ramSize - 0x10000`, using the page-aligned size |
 | Boot CPU `X0`, `SP_EL1` | `dtbIPA` |
 | `X1`, `X2`, `X3` | Zero |
 | `CPSR` | `0x3c5`, EL1h with DAIF masked |
 | `SCTLR_EL1` | `0x00C5_0838`, RES1 bits set with MMU and caches disabled |
+| `CPACR_EL1` | `0x0030_0000`, FP and Advanced SIMD enabled at EL0 and EL1 |
 
-`ELF64Loader` auto-detects ELF by magic on images of at least 64 bytes.
-It loads little-endian AArch64 `PT_LOAD` segments at `p_paddr`, falling back
-to `p_vaddr` when `p_paddr` is zero, zero-fills BSS, and uses `e_entry` as
-the initial `PC`. Other images load as raw binaries. The VM reserves the
-top 64 KiB of RAM for the generated FDT v17 blob and 64 KiB per vCPU below
-it for descending stacks. CPU i starts with `SP_EL1 = dtbIPA - i * 0x10000`.
+`ARM64ImageLoader` checks ELF first and delegates to `ELF64Loader`, which
+loads little-endian AArch64 `PT_LOAD` segments at `p_paddr` (or `p_vaddr` if
+zero), zero-fills BSS, and enters at `e_entry`. The Linux ARM64 `Image` has
+a 64-byte header with `ARM\x64` magic at offset `0x38`. It loads at RAM
+base plus `text_offset` (`0x80000` if zero) and zero-fills any remaining
+bytes up to `image_size`. Other images load as raw binaries.
+
+The VM reserves the top 64 KiB of RAM for the generated FDT v17 blob and
+64 KiB per vCPU below it for descending stacks. CPU i starts with
+`SP_EL1 = dtbIPA - i * 0x10000`. The initrd fits below the stacks and
+starts at or above the end of the loaded kernel.
+
+The FDT `/chosen` node includes `stdout-path` and a random 64-bit
+`kaslr-seed`. It carries `bootargs` when a nonempty command line is
+configured, and `linux,initrd-start` and `linux,initrd-end` for the initrd's
+inclusive start and exclusive end. Each address and the seed use two
+32-bit cells.
 
 Each vCPU owns one Foundation.Thread for its full Hypervisor.framework
 lifetime. Create, configure, inject IRQs, unmask the timer, run, and destroy
