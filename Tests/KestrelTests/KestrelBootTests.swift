@@ -233,6 +233,166 @@ final class KestrelBootTests: XCTestCase {
         }
     }
 
+    func testHardwareGICv3SMPAndPL011InterruptDelivery() throws {
+        if try runInSignedXCTest(method: String(#function.dropLast(2))) { return }
+        let guest = """
+            ldr w4, [x0, #4]
+            rev w4, w4
+            subs w4, w4, #11
+            b.lo Lfailure
+            add x4, x0, x4
+        Lscan:
+            cmp x0, x4
+            b.hi Lfailure
+            mov x5, x0
+            adr x6, Lcompatible
+        Lcompare:
+            ldrb w7, [x5], #1
+            ldrb w8, [x6], #1
+            cmp w7, w8
+            b.ne Lnext
+            cbnz w8, Lcompare
+            b Lsetup
+        Lnext:
+            add x0, x0, #1
+            b Lscan
+        Lcompatible:
+            .asciz "arm,gic-v3"
+            .balign 4
+        Lsetup:
+            adr x0, Lvectors
+            msr VBAR_EL1, x0
+            mov x0, #7
+            msr ICC_SRE_EL1, x0
+            isb
+            mov x0, #0xff
+            msr ICC_PMR_EL1, x0
+            mov x0, #1
+            msr ICC_IGRPEN1_EL1, x0
+            isb
+            mov x19, #0x08000000
+            mov x20, #0x080a0000
+            ldr x1, [x20, #8]
+            lsr x1, x1, #32
+            cbnz w1, Lfailure
+            add x2, x20, #0x20000
+            ldr x1, [x2, #8]
+            lsr x1, x1, #32
+            cmp w1, #1
+            b.ne Lfailure
+            ldr w1, [x20, #0x14]
+            bic w1, w1, #2
+            str w1, [x20, #0x14]
+            add x2, x20, #0x10000
+            mov w1, #-1
+            str w1, [x2, #0x100]
+            mov w1, #0x37
+            str w1, [x19]
+            mov w1, #2
+            str w1, [x19, #0x84]
+            str w1, [x19, #0x104]
+            mov x21, #0x09000000
+            mov w1, #0x10
+            str w1, [x21, #0x38]
+            dsb sy
+            mov w22, #0
+            msr DAIFClr, #2
+            mov w2, #0x1000000
+        LwaitIRQ:
+            cbnz w22, LstartCPU
+            subs w2, w2, #1
+            b.ne LwaitIRQ
+            b Lfailure
+        LstartCPU:
+            movz w0, #3
+            movk w0, #0xc400, lsl #16
+            mov x1, #1
+            adr x2, Lsecondary
+            adr x3, Lflag
+            hvc #0
+            cbnz x0, Lfailure
+            adr x3, Lflag
+            mov w2, #0x10000000
+        LwaitCPU:
+            ldar w1, [x3]
+            cbnz w1, Lsuccess
+            subs w2, w2, #1
+            b.ne LwaitCPU
+            b Lfailure
+        Lsecondary:
+            mrs x1, MPIDR_EL1
+            and x1, x1, #0xff
+            cmp x1, #1
+            b.ne Lfailure
+            adr x2, Lflag
+            cmp x0, x2
+            b.ne Lfailure
+            stlr w1, [x0]
+        Lidle:
+            wfi
+            b Lidle
+        Lflag:
+            .long 0
+            .balign 2048
+        Lvectors:
+            .space 0x280
+            mrs x1, ICC_IAR1_EL1
+            cmp w1, #33
+            b.ne Lfailure
+            msr ICC_EOIR1_EL1, x1
+            ldrb w22, [x21]
+            cmp w22, #0x4b
+            b.ne Lfailure
+            eret
+            .space 0x800 - (. - Lvectors)
+        """
+        let message = "GICV3 SMP OK"
+        let capture = UARTCapture()
+        let vm = try VirtualMachine(cpuCount: 2, gicVersion: 3, uartSink: capture.append)
+        try vm.loadKernel(assembleGuest(guest, message: message))
+        vm.uart.pushRXBytes([0x4B])
+        XCTAssertEqual(try vm.run(), .systemOff)
+        XCTAssertEqual(capture.text, message + "\n")
+    }
+
+    func testGuestEL2BootAtCurrentEL2() throws {
+        try XCTSkipUnless(KestrelVersion.isEL2Supported(), "Host does not support EL2")
+        if try runInSignedXCTest(method: String(#function.dropLast(2))) { return }
+        let guest = """
+            adr x2, Lvectors
+            mov x0, x2
+            msr VBAR_EL2, x0
+            isb
+            mrs x0, VBAR_EL2
+            cmp x0, x2
+            b.ne Lfailure
+            mrs x1, CurrentEL
+            ubfx x1, x1, #2, #2
+            cmp x1, #2
+            b.eq Lsuccess
+            b Lfailure
+            .balign 2048
+        Lvectors:
+            .space 0x200
+            mrs x1, ESR_EL2
+            lsr x1, x1, #26
+            cmp x1, #0x16
+            b.eq LforwardPSCI
+            movz w0, #9
+            movk w0, #0x8400, lsl #16
+        LforwardPSCI:
+            smc #0
+            eret
+            .space 0x800 - (. - Lvectors)
+        """
+        let message = "EL2 BOOT OK"
+        let capture = UARTCapture()
+        let vm = try VirtualMachine(el2Enabled: true, uartSink: capture.append)
+        try vm.loadKernel(assembleGuest(guest, message: message))
+        XCTAssertEqual(try vm.run(), .systemOff)
+        XCTAssertEqual(capture.text, message + "\n")
+    }
+
     func testLinuxARM64ImageHeaderInitrdAndBootargs() throws {
         if try runInSignedXCTest(method: String(#function.dropLast(2))) { return }
 
