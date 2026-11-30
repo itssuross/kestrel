@@ -5,7 +5,8 @@ import KestrelCore
 @main
 struct KestrelCLI {
     private static let bytesPerMiB = 1024 * 1024
-    private static let usage = "Usage: kestrel [--kernel <path>] [--bios <path> [--nvram <path>]] [--initrd <path>] [--append <cmdline>] [--ram-mb <mb>] [--cpus <count>] [--drive <path[:ro|:rw]>]... [--drive-readonly] [--net <none|user|loopback>] [--mac <xx:xx:xx:xx:xx:xx>] [--gdb <port> [--freeze]] [--no-stdin] [--verbose]\n"
+    private static let usage = "Usage: kestrel [--kernel <path>] [--bios <path> [--nvram <path>]] [--initrd <path>] [--append <cmdline>] [--ram-mb <mb>] [--cpus <count>] [--gic <2|3>] [--el2] [--drive <path[:ro|:rw]>]... [--drive-readonly] [--net <none|user|loopback>] [--mac <xx:xx:xx:xx:xx:xx>] [--gdb <port> [--freeze]] [--no-stdin] [--verbose]\n"
+        + "       kestrel --version | -V\n"
         + "Specify at least one of --kernel or --bios.\n"
         + "  --kernel <path> Load an ELF64, Linux Image, or raw ARM64 kernel\n"
         + "  --bios <path>  Boot an ARM64 firmware image from flash bank 0\n"
@@ -14,6 +15,9 @@ struct KestrelCLI {
         + "  --append <cmdline> Pass a command line to the kernel (quote it as one argument)\n"
         + "  --ram-mb <mb>  Guest RAM in MiB (default 64)\n"
         + "  --cpus <count> Number of vCPUs, 1 through 8 (default 1)\n"
+        + "  --gic <2|3>    Select emulated GICv2 (default) or native GICv3\n"
+        + "  --el2          Start the guest at EL2 on supported hardware\n"
+        + "  --version, -V  Print the Kestrel version and exit\n"
         + "  --drive <path[:ro|:rw]> Attach a raw VirtIO disk image (repeat up to 8 times)\n"
         + "  --drive-readonly  Default unsuffixed drives to read-only (otherwise read/write)\n"
         + "  --net <mode>   Network backend (none, user for vmnet shared NAT, or loopback, default none)\n"
@@ -21,7 +25,7 @@ struct KestrelCLI {
         + "  --gdb <port>   Listen for GDB or LLDB on 127.0.0.1 (ports 1 through 65535)\n"
         + "  --freeze       Pause at guest entry until the debugger resumes (requires --gdb)\n"
         + "  --no-stdin     Disable serial input forwarding\n"
-        + "  --verbose      Show image format, entry point, DTB IPA, vCPUs, firmware, NVRAM, drives, networking, initrd, and bootargs\n"
+        + "  --verbose      Show image format, entry point, DTB IPA, vCPUs, GIC, EL2, firmware, NVRAM, drives, networking, initrd, and bootargs\n"
         + "  --help         Show this help\n"
         + "When stdin is a terminal, press Ctrl-A then p to signal the guest power button, or Ctrl-A then x to exit."
 
@@ -35,6 +39,8 @@ struct KestrelCLI {
             var appendArgs: String?
             var ramSize = 64 * bytesPerMiB
             var cpuCount = 1
+            var gicVersion = 2
+            var el2Enabled = false
             var driveArguments: [String] = []
             var driveReadOnly = false
             var networkMode = NetworkMode.none
@@ -45,6 +51,9 @@ struct KestrelCLI {
             var verbose = false
             while let flag = arguments.popFirst() {
                 switch flag {
+                case "--version", "-V":
+                    print("kestrel \(KestrelVersion.current)")
+                    return
                 case "--help":
                     print(usage)
                     return
@@ -70,6 +79,14 @@ struct KestrelCLI {
                         throw CLIError.invalidCPUCount(value)
                     }
                     cpuCount = count
+                case "--gic":
+                    let value = try takeValue(for: flag, from: &arguments)
+                    guard let version = Int(value), version == 2 || version == 3 else {
+                        throw CLIError.invalidGICVersion(value)
+                    }
+                    gicVersion = version
+                case "--el2":
+                    el2Enabled = true
                 case "--drive":
                     guard driveArguments.count < VirtualMachine.maxBlockDevices else { throw CLIError.tooManyDrives }
                     driveArguments.append(try takeValue(for: flag, from: &arguments))
@@ -120,7 +137,8 @@ struct KestrelCLI {
             case .loopback: LoopbackNetworkBackend(macAddress: mac)
             }
             let vm = try VirtualMachine(
-                ramSizeBytes: ramSize, cpuCount: cpuCount, blockStorages: storages, networkBackend: networkBackend
+                ramSizeBytes: ramSize, cpuCount: cpuCount, gicVersion: gicVersion, el2Enabled: el2Enabled,
+                blockStorages: storages, networkBackend: networkBackend
             )
             if let biosData {
                 try vm.loadFirmware(biosData, nvramPath: nvramPath)
@@ -146,7 +164,7 @@ struct KestrelCLI {
                     " initrd=0x\(String($0.lowerBound, radix: 16))..<0x\(String($0.upperBound, radix: 16))"
                 } ?? ""
                 let bootargs = appendArgs.map { " bootargs=\($0.debugDescription)" } ?? ""
-                let diagnostic = "kestrel: format=\(format) entry=0x\(entryPoint) dtb=0x\(dtbIPA) cpus=\(cpuCount) net=\(networkMode.rawValue) mac=\(mac)\(bios)\(nvram)\(driveDetails)\(initrd)\(bootargs)\n"
+                let diagnostic = "kestrel: format=\(format) entry=0x\(entryPoint) dtb=0x\(dtbIPA) cpus=\(cpuCount) gic=v\(gicVersion) el2=\(el2Enabled) net=\(networkMode.rawValue) mac=\(mac)\(bios)\(nvram)\(driveDetails)\(initrd)\(bootargs)\n"
                 try? FileHandle.standardError.write(contentsOf: Data(diagnostic.utf8))
             }
             if let gdbPort {
@@ -209,6 +227,7 @@ struct KestrelCLI {
         case missingGDBPort
         case missingValue(String)
         case invalidCPUCount(String)
+        case invalidGICVersion(String)
         case invalidRAM(String)
         case invalidGDBPort(String)
         case invalidNetworkMode(String)
@@ -226,6 +245,7 @@ struct KestrelCLI {
             case .sharedFlashPath: "--bios and --nvram require separate paths"
             case let .missingValue(flag): "\(flag) requires a value"
             case let .invalidCPUCount(value): "Invalid vCPU count \(value), expected 1 through 8"
+            case let .invalidGICVersion(value): "Invalid --gic value \(value), expected 2 or 3"
             case let .invalidRAM(value): "Invalid guest RAM size \(value) MiB"
             case let .invalidGDBPort(value): "Invalid GDB port \(value), expected 1 through 65535"
             case let .invalidNetworkMode(value): "Invalid network mode \(value), expected none, user, or loopback"
