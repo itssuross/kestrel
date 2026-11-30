@@ -2,14 +2,16 @@ import Foundation
 import Hypervisor
 
 public final class VirtualMachine: PSCIHandler, @unchecked Sendable {
+    public static let maxBlockDevices = 8
     private static let reservationSize: UInt64 = 0x10000
 
     private var memory: GuestMemory!
     private let vcpus: [VirtualCPU]
-    private let hasVirtIOBlock: Bool
+    private let virtioBlockSlots: [(baseAddress: UInt64, spi: UInt32)]
     public let uart: PL011UART
     public let rtc = PL031RTC()
-    public let virtioBlock: VirtIOBlockDevice
+    public let virtioBlocks: [VirtIOBlockDevice]
+    public var virtioBlock: VirtIOBlockDevice { virtioBlocks[0] }
     public let virtioRNG: VirtIORNGDevice
     public let gic: GICv2
     public private(set) var initrdRange: Range<UInt64>?
@@ -35,38 +37,64 @@ public final class VirtualMachine: PSCIHandler, @unchecked Sendable {
     }
 
     public convenience init(
-        ramSizeBytes: Int, cpuCount: Int = 1,
+        ramSize: Int, cpuCount: Int = 1,
         blockStorage: (any BlockStorage)? = nil, uartSink: (@Sendable (UInt8) -> Void)? = nil
     ) throws(HypervisorError) {
-        try self.init(ramSize: ramSizeBytes, cpuCount: cpuCount, blockStorage: blockStorage, uartSink: uartSink)
+        try self.init(ramSizeBytes: ramSize, cpuCount: cpuCount, blockStorage: blockStorage, uartSink: uartSink)
+    }
+
+    public convenience init(
+        ramSizeBytes: Int = 64 * 1024 * 1024, cpuCount: Int = 1,
+        blockStorage: (any BlockStorage)?, uartSink: (@Sendable (UInt8) -> Void)? = nil
+    ) throws(HypervisorError) {
+        try self.init(
+            ramSizeBytes: ramSizeBytes, cpuCount: cpuCount,
+            blockStorages: blockStorage.map { [$0] } ?? [], uartSink: uartSink
+        )
     }
 
     public init(
-        ramSize: Int = 64 * 1024 * 1024, cpuCount: Int = 1,
-        blockStorage: (any BlockStorage)? = nil, uartSink: (@Sendable (UInt8) -> Void)? = nil
+        ramSizeBytes: Int = 64 * 1024 * 1024, cpuCount: Int = 1,
+        blockStorages: [any BlockStorage] = [], uartSink: (@Sendable (UInt8) -> Void)? = nil
     ) throws(HypervisorError) {
+        guard blockStorages.count <= Self.maxBlockDevices else {
+            throw .framework(
+                code: hv_return_t(HV_BAD_ARGUMENT), context: "blockStorages supports at most 8 block devices"
+            )
+        }
         guard (1...8).contains(cpuCount) else {
             throw .framework(code: hv_return_t(HV_BAD_ARGUMENT), context: "cpuCount must be in 1...8")
         }
-        guard ramSize > Int(Self.reservationSize) * (cpuCount + 1) else {
-            throw .invalidMemorySize(ramSize)
+        guard ramSizeBytes > Int(Self.reservationSize) * (cpuCount + 1) else {
+            throw .invalidMemorySize(ramSizeBytes)
         }
         gic = GICv2(cpuCount: cpuCount)
         vcpus = (0..<cpuCount).map(VirtualCPU.init(cpuIndex:))
         uart = PL011UART(sink: uartSink)
         try hvCheck(hv_vm_create(nil), context: "hv_vm_create")
         do {
-            let ram = try GuestMemory(size: ramSize)
+            let ram = try GuestMemory(size: ramSizeBytes)
             memory = ram
-            virtioBlock = VirtIOBlockDevice(memory: ram, storage: blockStorage)
+            let attached = blockStorages.enumerated().map { index, storage in
+                if index == 0 { return VirtIOBlockDevice(memory: ram, storage: storage) }
+                return VirtIOBlockDevice(
+                    memory: ram, storage: storage,
+                    baseAddress: 0x0a00_2000 + UInt64(index - 1) * VirtIOBlockDevice.defaultSize,
+                    irqIntID: 50 + UInt32(index - 1)
+                )
+            }
+            virtioBlocks = attached.isEmpty ? [VirtIOBlockDevice(memory: ram, storage: nil)] : attached
+            virtioBlockSlots = attached.map { ($0.baseAddress, $0.irqIntID - 32) }
             virtioRNG = VirtIORNGDevice(memory: ram)
-            hasVirtIOBlock = blockStorage != nil
         } catch {
             _ = hv_vm_destroy()
             throw error
         }
-        virtioBlock.onInterrupt = { [gic] in
-            gic.setPending(intID: VirtIOBlockDevice.defaultIRQIntID, onCPU: 0)
+        for device in virtioBlocks {
+            device.onInterrupt = { [gic, irqIntID = device.irqIntID] in
+                gic.setPending(intID: irqIntID, onCPU: 0)
+            }
+            mmio.register(device)
         }
         uart.onInterrupt = { [gic] in
             gic.setPending(intID: PL011UART.defaultIRQIntID, onCPU: 0)
@@ -74,7 +102,6 @@ public final class VirtualMachine: PSCIHandler, @unchecked Sendable {
         virtioRNG.onInterrupt = { [gic] in
             gic.setPending(intID: VirtIORNGDevice.defaultIRQIntID, onCPU: 0)
         }
-        mmio.register(virtioBlock)
         mmio.register(virtioRNG)
         mmio.register(uart)
         mmio.register(rtc)
@@ -91,7 +118,7 @@ public final class VirtualMachine: PSCIHandler, @unchecked Sendable {
         gdbServer?.stop()
         debugController?.releaseMemory()
         if memory != nil {
-            virtioBlock.detachMemory()
+            for device in virtioBlocks { device.detachMemory() }
             virtioRNG.detachMemory()
             memory = nil
             _ = hv_vm_destroy()
@@ -179,7 +206,7 @@ public final class VirtualMachine: PSCIHandler, @unchecked Sendable {
         let kaslrSeed = UInt64.random(in: 0...UInt64.max)
         let dtb = DeviceTreeBuilder.buildVirtDTB(
             ramBase: memory.baseIPA, ramSize: UInt64(memory.size), cpuCount: vcpus.count,
-            hasVirtIOBlock: hasVirtIOBlock, bootargs: bootargs, initrdRange: initrdRange, kaslrSeed: kaslrSeed
+            virtioBlockSlots: virtioBlockSlots, bootargs: bootargs, initrdRange: initrdRange, kaslrSeed: kaslrSeed
         )
         try memory.write(data: dtb, atIPA: dtbIPA)
         finished = 0
