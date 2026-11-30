@@ -1,5 +1,6 @@
 import Foundation
 import Hypervisor
+import os
 
 public final class VirtualMachine: PSCIHandler, @unchecked Sendable {
     public static let maxBlockDevices = 8
@@ -17,16 +18,29 @@ public final class VirtualMachine: PSCIHandler, @unchecked Sendable {
     public let virtioRNG: VirtIORNGDevice
     public let virtioNet: VirtIONetDevice
     public let gic: GICv2
-    public private(set) var pflash: PFlashDevice?
-    public private(set) var initrdRange: Range<UInt64>?
-    public private(set) var debugController: DebugController?
-    public private(set) var gdbServer: GDBStubServer?
-    public var bootargs: String?
+    private struct Configuration {
+        var pflash: PFlashDevice?
+        var initrdRange: Range<UInt64>?
+        var debugController: DebugController?
+        var gdbServer: GDBStubServer?
+        var bootargs: String?
+        var isRunning = false
+    }
+
+    private let configuration = OSAllocatedUnfairLock(uncheckedState: Configuration())
+    public var pflash: PFlashDevice? { configuration.withLockUnchecked { $0.pflash } }
+    public var initrdRange: Range<UInt64>? { configuration.withLock { $0.initrdRange } }
+    public var debugController: DebugController? { configuration.withLock { $0.debugController } }
+    public var gdbServer: GDBStubServer? { configuration.withLock { $0.gdbServer } }
+    public var isRunning: Bool { configuration.withLock { $0.isRunning } }
+    public var bootargs: String? {
+        get { configuration.withLock { $0.bootargs } }
+        set { configuration.withLock { if !$0.isRunning { $0.bootargs = newValue } } }
+    }
     private let mmio = MMIODispatcher()
     private let condition = NSCondition()
     private var threads: [Int: Thread] = [:]
     private var finished = 0
-    private var running = false
     private var stopRequested = false
     private var result: Result<VMExitStatus, HypervisorError>?
     private var loadedEntryPC = GuestMemory.defaultKernelLoadIPA
@@ -111,6 +125,9 @@ public final class VirtualMachine: PSCIHandler, @unchecked Sendable {
         uart.onInterrupt = { [gic] in
             gic.setPending(intID: PL011UART.defaultIRQIntID, onCPU: 0)
         }
+        rtc.onInterrupt = { [gic] in
+            gic.setPending(intID: PL031RTC.defaultIRQIntID, onCPU: 0)
+        }
         gpio.onInterrupt = { [gic] in
             gic.setPending(intID: PL061GPIO.defaultIRQIntID, onCPU: 0)
         }
@@ -142,7 +159,7 @@ public final class VirtualMachine: PSCIHandler, @unchecked Sendable {
             virtioRNG.detachMemory()
             virtioNet.detachMemory()
             pflash?.unmap()
-            pflash = nil
+            configuration.withLock { $0.pflash = nil }
             memory = nil
             _ = hv_vm_destroy()
         }
@@ -150,7 +167,7 @@ public final class VirtualMachine: PSCIHandler, @unchecked Sendable {
 
     public func loadFirmware(_ biosData: Data, nvramPath: String? = nil) throws {
         try condition.withLock {
-            guard !running else {
+            guard !isRunning else {
                 throw HypervisorError.framework(code: hv_return_t(HV_BUSY), context: "loadFirmware")
             }
             guard pflash == nil else {
@@ -158,14 +175,14 @@ public final class VirtualMachine: PSCIHandler, @unchecked Sendable {
             }
             let flash = try PFlashDevice(biosData: biosData, nvramPath: nvramPath)
             mmio.register(flash.codeFlashMMIO)
-            pflash = flash
+            configuration.withLockUnchecked { $0.pflash = flash }
             loadedEntryPC = PFlashDevice.bank0BaseIPA
         }
     }
 
     public func enableGDBStub(port: UInt16, freezeOnStart: Bool = false) throws -> UInt16 {
         try condition.withLock {
-            guard !running, gdbServer == nil else {
+            guard !isRunning, gdbServer == nil else {
                 throw HypervisorError.framework(code: hv_return_t(HV_BUSY), context: "enableGDBStub")
             }
             let controller = DebugController(memory: memory, freezeOnStart: freezeOnStart)
@@ -176,8 +193,10 @@ public final class VirtualMachine: PSCIHandler, @unchecked Sendable {
                 }
             )
             let server = try GDBStubServer(port: port, cpuCount: vcpus.count, controller: controller)
-            debugController = controller
-            gdbServer = server
+            configuration.withLock {
+                $0.debugController = controller
+                $0.gdbServer = server
+            }
             return server.boundPort
         }
     }
@@ -188,7 +207,7 @@ public final class VirtualMachine: PSCIHandler, @unchecked Sendable {
     ) throws -> LoadedKernelImage {
         condition.lock()
         defer { condition.unlock() }
-        guard !running else { throw HypervisorError.framework(code: hv_return_t(HV_BUSY), context: "loadKernel") }
+        guard !isRunning else { throw HypervisorError.framework(code: hv_return_t(HV_BUSY), context: "loadKernel") }
         let loaded = try ARM64ImageLoader.load(
             image, into: memory, rawLoadIPA: loadIPA,
             upperBoundIPA: initrdRange?.lowerBound ?? stacksBottomIPA
@@ -201,7 +220,7 @@ public final class VirtualMachine: PSCIHandler, @unchecked Sendable {
     public func loadInitrd(_ data: Data) throws(HypervisorError) -> Range<UInt64> {
         condition.lock()
         defer { condition.unlock() }
-        guard !running else { throw .framework(code: hv_return_t(HV_BUSY), context: "loadInitrd") }
+        guard !isRunning else { throw .framework(code: hv_return_t(HV_BUSY), context: "loadInitrd") }
 
         let alignedSize = (UInt64(data.count) + 4095) & ~UInt64(4095)
         let stacksBottomIPA = self.stacksBottomIPA
@@ -214,39 +233,55 @@ public final class VirtualMachine: PSCIHandler, @unchecked Sendable {
         }
         let range = startIPA..<(startIPA + UInt64(data.count))
         try memory.write(data: data, atIPA: startIPA)
-        initrdRange = range
+        configuration.withLock { $0.initrdRange = range }
         return range
     }
 
-    public func run(entryPC: UInt64? = nil) throws(HypervisorError) -> VMExitStatus {
+    public func flushNVRAM() throws {
+        try condition.withLock {
+            guard !isRunning else {
+                throw HypervisorError.framework(code: hv_return_t(HV_BUSY), context: "flushNVRAM")
+            }
+            try pflash?.flushNVRAM()
+        }
+    }
+
+    public func run(entryPC: UInt64? = nil) throws -> VMExitStatus {
         condition.lock()
-        guard !running else {
+        guard !isRunning else {
             condition.unlock()
-            throw .framework(code: hv_return_t(HV_BUSY), context: "run")
+            throw HypervisorError.framework(code: hv_return_t(HV_BUSY), context: "run")
         }
-        running = true
+        configuration.withLock { $0.isRunning = true }
         var startedNetwork = false
-        defer {
-            if startedNetwork {
-                condition.unlock()
-                networkBackend?.stop()
-                condition.lock()
-            }
-            if let debugController, let gdbServer {
-                debugController.notifyVMExited(statusCode: 0)
-                condition.unlock()
-                gdbServer.stop()
-                debugController.releaseMemory()
-                condition.lock()
-                self.debugController = nil
-                self.gdbServer = nil
-            }
-            try? pflash?.flushNVRAM()
-            running = false
-            stopRequested = false
-            result = nil
+        let execution = Result { try executeLocked(entryPC: entryPC, startedNetwork: &startedNetwork) }
+        if startedNetwork {
             condition.unlock()
+            networkBackend?.stop()
+            condition.lock()
         }
+        if let debugController, let gdbServer {
+            debugController.notifyVMExited(statusCode: 0)
+            condition.unlock()
+            gdbServer.stop()
+            debugController.releaseMemory()
+            condition.lock()
+            configuration.withLock {
+                $0.debugController = nil
+                $0.gdbServer = nil
+            }
+        }
+        let persistence = Result { try pflash?.flushNVRAM() }
+        stopRequested = false
+        result = nil
+        configuration.withLock { $0.isRunning = false }
+        condition.unlock()
+        let status = try execution.get()
+        try persistence.get()
+        return status
+    }
+
+    private func executeLocked(entryPC: UInt64?, startedNetwork: inout Bool) throws(HypervisorError) -> VMExitStatus {
         if let result { return try result.get() }
         let kaslrSeed = UInt64.random(in: 0...UInt64.max)
         let dtb = DeviceTreeBuilder.buildVirtDTB(
@@ -285,7 +320,7 @@ public final class VirtualMachine: PSCIHandler, @unchecked Sendable {
         guard vcpus.indices.contains(cpu) else { return -2 }
         guard (memory.baseIPA..<(memory.baseIPA + UInt64(memory.size))).contains(entryPoint) else { return -9 }
         guard threads[cpu] == nil else { return -4 }
-        guard running, result == nil else { return -3 }
+        guard isRunning, result == nil else { return -3 }
         startLocked(cpu: cpu, entry: entryPoint, x0: contextID)
         return 0
     }
@@ -328,7 +363,7 @@ public final class VirtualMachine: PSCIHandler, @unchecked Sendable {
 
     private func stop(_ terminal: Result<VMExitStatus, HypervisorError>, allowBeforeRun: Bool = false) {
         condition.withLock {
-            guard (running || allowBeforeRun), result == nil else { return }
+            guard (isRunning || allowBeforeRun), result == nil else { return }
             result = terminal
             stopRequested = true
             debugController?.detachAndResume()
@@ -340,7 +375,7 @@ public final class VirtualMachine: PSCIHandler, @unchecked Sendable {
     func readGuestBytes(atIPA ipa: UInt64, count: Int) throws(HypervisorError) -> Data {
         condition.lock()
         defer { condition.unlock() }
-        guard !running else { throw .framework(code: hv_return_t(HV_BUSY), context: "readGuestBytes") }
+        guard !isRunning else { throw .framework(code: hv_return_t(HV_BUSY), context: "readGuestBytes") }
         return try memory.readBytes(atIPA: ipa, count: count)
     }
 }
