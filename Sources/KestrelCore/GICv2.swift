@@ -1,6 +1,12 @@
 import Foundation
+import os
 
 public final class GICv2: @unchecked Sendable {
+    public static let distributorBaseAddress: UInt64 = 0x0800_0000
+    public static let distributorSize: UInt64 = 0x10000
+    public static let cpuInterfaceBaseAddress: UInt64 = 0x0801_0000
+    public static let cpuInterfaceSize: UInt64 = 0x10000
+
     public static var currentCPUIndex: Int {
         get { Thread.current.threadDictionary["Kestrel.GICv2.cpu"] as? Int ?? 0 }
         set { Thread.current.threadDictionary["Kestrel.GICv2.cpu"] = newValue }
@@ -20,7 +26,7 @@ public final class GICv2: @unchecked Sendable {
         var activeSPI: UInt32 = 0
     }
 
-    private let lock = NSLock()
+    private let lock = OSAllocatedUnfairLock()
     private var cpus: [CPU]
     private var shared = Bank()
     private var targets = Array(repeating: UInt8(1), count: 32)
@@ -28,7 +34,22 @@ public final class GICv2: @unchecked Sendable {
     private var pendingCallback: (@Sendable (Int) -> Void)?
     private var endCallback: (@Sendable (Int, UInt32) -> Void)?
 
-    public init(cpuCount: Int = 1) {
+    private let distributorBaseAddress: UInt64
+    private let distributorSize: UInt64
+    private let cpuInterfaceBaseAddress: UInt64
+    private let cpuInterfaceSize: UInt64
+
+    public init(
+        cpuCount: Int = 1,
+        distributorBaseAddress: UInt64 = GICv2.distributorBaseAddress,
+        distributorSize: UInt64 = GICv2.distributorSize,
+        cpuInterfaceBaseAddress: UInt64 = GICv2.cpuInterfaceBaseAddress,
+        cpuInterfaceSize: UInt64 = GICv2.cpuInterfaceSize
+    ) {
+        self.distributorBaseAddress = distributorBaseAddress
+        self.distributorSize = distributorSize
+        self.cpuInterfaceBaseAddress = cpuInterfaceBaseAddress
+        self.cpuInterfaceSize = cpuInterfaceSize
         precondition((1...8).contains(cpuCount))
         cpus = Array(repeating: CPU(), count: cpuCount)
     }
@@ -46,8 +67,8 @@ public final class GICv2: @unchecked Sendable {
     private struct Endpoint: MMIODevice {
         let gic: GICv2
         let distributor: Bool
-        var baseAddress: UInt64 { distributor ? 0x0800_0000 : 0x0801_0000 }
-        let size: UInt64 = 0x10000
+        var baseAddress: UInt64 { distributor ? gic.distributorBaseAddress : gic.cpuInterfaceBaseAddress }
+        var size: UInt64 { distributor ? gic.distributorSize : gic.cpuInterfaceSize }
 
         func read(offset: UInt64, accessSize: Int) -> UInt64 {
             gic.access(distributor, offset, accessSize, nil)
@@ -108,7 +129,7 @@ public final class GICv2: @unchecked Sendable {
     private func access(_ distributor: Bool, _ offset: UInt64, _ size: Int, _ value: UInt32?) -> UInt64 {
         let cpu = Self.currentCPUIndex
         lock.lock()
-        guard cpus.indices.contains(cpu), offset < 0x10000 else {
+        guard cpus.indices.contains(cpu), offset < (distributor ? distributorSize : cpuInterfaceSize), offset <= UInt64(Int.max) else {
             lock.unlock()
             return 0
         }
