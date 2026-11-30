@@ -13,6 +13,7 @@ public enum DeviceTreeBuilder {
         uartSize: UInt64 = PL011UART.defaultSize,
         cpuCount: Int = 1,
         virtioBlockSlots: [(baseAddress: UInt64, spi: UInt32)] = [],
+        hasVirtIONet: Bool = false,
         bootargs: String? = nil,
         initrdRange: Range<UInt64>? = nil,
         kaslrSeed: UInt64 = 0
@@ -104,6 +105,13 @@ public enum DeviceTreeBuilder {
             size: VirtIORNGDevice.defaultSize, spi: VirtIORNGDevice.defaultIRQIntID - 32
         )
 
+        if hasVirtIONet {
+            addVirtIONode(
+                to: &tree, base: VirtIONetDevice.defaultBaseAddress,
+                size: VirtIONetDevice.defaultSize, spi: VirtIONetDevice.defaultIRQIntID - 32
+            )
+        }
+
         tree.beginNode("psci")
         tree.property("compatible", "arm,psci-1.0\0arm,psci-0.2")
         tree.property("method", "hvc")
@@ -145,6 +153,7 @@ public enum DeviceTreeBuilder {
         uartSize: UInt64 = PL011UART.defaultSize,
         cpuCount: Int = 1,
         hasVirtIOBlock: Bool,
+        hasVirtIONet: Bool = false,
         bootargs: String? = nil,
         initrdRange: Range<UInt64>? = nil,
         kaslrSeed: UInt64 = 0
@@ -152,7 +161,7 @@ public enum DeviceTreeBuilder {
         let slots = hasVirtIOBlock ? [(VirtIOBlockDevice.defaultBaseAddress, VirtIOBlockDevice.defaultIRQIntID - 32)] : []
         return buildVirtDTB(
             ramBase: ramBase, ramSize: ramSize, uartBase: uartBase, uartSize: uartSize,
-            cpuCount: cpuCount, virtioBlockSlots: slots, bootargs: bootargs,
+            cpuCount: cpuCount, virtioBlockSlots: slots, hasVirtIONet: hasVirtIONet, bootargs: bootargs,
             initrdRange: initrdRange, kaslrSeed: kaslrSeed
         )
     }
