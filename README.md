@@ -1,4 +1,4 @@
-# Kestrel v0.8.0
+# Kestrel v0.9.0
 
 Kestrel (`itssuross/kestrel`) boots Linux ARM64 `Image` files, AArch64 ELF64
 kernels, and raw ARM64 images on Apple Silicon. It supports an optional
@@ -7,10 +7,9 @@ guest RAM and multi-core execution. The boot vCPU starts in EL1h and can
 bring up secondary cores through PSCI. Guests have a GICv2 interrupt
 controller, an ARMv8 virtual timer per core, an interactive PL011 serial
 console, an ARM PL031 real-time clock, and VirtIO-MMIO v2 entropy and block
-devices. v0.8.0 adds indirect split virtqueues and support for up to eight
-VirtIO block drives.
-The loader and Flattened Device Tree (FDT) builder have zero external
-dependencies.
+devices with up to eight attached drives. v0.9.0 adds VirtIO-MMIO v2
+Ethernet with Apple vmnet shared NAT and an in-memory loopback backend.
+Kestrel has zero external dependencies.
 
 ## Requirements
 
@@ -28,6 +27,7 @@ dependencies.
 | `0x0a00_0000` | VirtIO-MMIO v2 block slot 0, size `0x1000` |
 | `0x0a00_1000` | VirtIO-MMIO v2 entropy transport, size `0x1000` |
 | `0x0a00_2000`–`0x0a00_8000` | VirtIO-MMIO v2 block slots 1–7, stride and size `0x1000` |
+| `0x0a00_9000` | VirtIO-MMIO v2 Ethernet transport, size `0x1000` |
 | `0x4000_0000` | Read/write/execute guest RAM |
 | `0x4008_0000` | Default raw kernel load address and entry point |
 | `ramBase + text_offset` | Linux `Image` load address and entry point, with `0x80000` as the default offset |
@@ -39,7 +39,8 @@ UART0 and RAM use QEMU `virt` base addresses. Kestrel reserves the top 64 KiB
 of page-aligned guest RAM for the FDT v17 blob, which describes the CPUs, RAM,
 GICv2, virtual timer, UART, PL031 RTC, VirtIO-RNG, and PSCI interface. The FDT
 includes one `virtio,mmio` node per attached drive, starting with
-`/virtio_mmio@a000000`. The `/chosen` node carries a random
+`/virtio_mmio@a000000`. When networking is enabled, the FDT also exposes
+`/virtio_mmio@a009000`. The `/chosen` node carries a random
 `kaslr-seed` and, when configured, `bootargs`, `linux,initrd-start`, and
 `linux,initrd-end`. On boot CPU entry, `X0` and `SP_EL1` contain `dtbIPA`,
 `X1` through `X3` are zero, and `CPACR_EL1 = 0x0030_0000` enables FP and
@@ -54,10 +55,13 @@ Advanced SIMD at EL0 and EL1.
 | VirtIO-Blk slot 0 used-ring interrupt (SPI 16) | 48 | CPU 0 by default |
 | VirtIO-RNG used-ring interrupt (SPI 17) | 49 | CPU 0 by default |
 | VirtIO-Blk slots 1–7 used-ring interrupts (SPIs 18–24) | 50–56 | CPU 0 by default |
+| VirtIO-Net used-ring interrupt (SPI 25) | 57 | CPU 0 by default |
 
 The PL031 RTC reports Unix time in seconds and accepts guest time loads.
 VirtIO-RNG supplies host-generated entropy on a split virtqueue with up to
-64 descriptors. VirtIO-RNG and VirtIO-Blk share the `VirtQueue` split-ring
+64 descriptors. VirtIO-Net uses separate RX and TX split virtqueues with
+up to 256 descriptors each and a 12-byte `virtio_net_hdr_v1` on each frame.
+VirtIO-RNG, VirtIO-Blk, and VirtIO-Net share the `VirtQueue` split-ring
 engine and advertise `VIRTIO_F_INDIRECT_DESC` (bit 28). A driver that negotiates
 the feature can submit a descriptor table through a single ring descriptor.
 
@@ -68,7 +72,9 @@ the feature can submit a descriptor table through a single ring descriptor.
 ```
 
 The script builds and ad-hoc signs the executable, XCTest bundle, and a local
-copy of the XCTest runner with the hypervisor entitlement. The hardware boot
+copy of the XCTest runner with the hypervisor entitlement. Keep restricted
+entitlements such as `com.apple.vm.networking` out of the ad-hoc signing
+entitlements. The hardware boot
 tests cover raw and ELF64 images, BSS zeroing, the FDT pointer in `X0`, UART
 output, PSCI version, shutdown, and reset. They also verify timer IRQ delivery
 and a secondary core receiving an SGI after CPU_ON. The block test submits a
@@ -82,6 +88,9 @@ The Linux `Image` test checks early FP access, BSS zeroing, initrd contents,
 and the kernel command line in the FDT from inside the guest.
 The GDB test verifies breakpoint patching and restoration, register and
 RAM inspection, two hardware single-steps, and the VM's exit reply.
+The VirtIO-Net test checks the MAC and link status, sends an Ethernet frame
+through an indirect TX chain, and verifies the loopback reply on RX and
+delivery of INTID 57.
 
 ## Run a guest
 
@@ -92,6 +101,7 @@ RAM inspection, two hardware single-steps, and the VM's exit reply.
 .build/debug/kestrel --kernel ./kernel.bin
 .build/debug/kestrel --kernel ./kernel.elf --drive ./disk.img:rw --drive ./seed.img:ro --verbose
 .build/debug/kestrel --kernel ./kernel.elf --drive ./disk.img --drive-readonly
+.build/debug/kestrel --kernel ./kernel.elf --net loopback --mac 52:54:00:12:34:56 --verbose
 .build/debug/kestrel --kernel ./kernel.elf --no-stdin
 .build/debug/kestrel --help
 ```
@@ -110,7 +120,8 @@ and exclusive end. Pass `--append` as one quoted argument to set
 Guest RAM defaults to 64 MiB. Use `--cpus` to configure 1–8 vCPUs (default 1).
 With `--verbose`, Kestrel writes the detected format (`elf64`, `linuxImage`, or
 `rawBinary`), entry point, DTB IPA, vCPU count, and any configured initrd
-range, bootargs, and indexed drive paths and modes to stderr before boot.
+range, bootargs, indexed drive paths and modes, network mode, and guest MAC
+to stderr before boot.
 
 UART output goes to stdout. Kestrel forwards stdin to the guest UART by
 default. When stdin is a terminal, Kestrel puts it in raw mode. Press
@@ -124,6 +135,13 @@ takes precedence. Read-only drives advertise read-only media and reject guest
 writes. Guest writes update read/write images in place, and a guest flush calls
 `fsync`. Capacity counts complete 512-byte sectors. Each drive supports read,
 write, and flush requests on one split virtqueue with up to 256 descriptors.
+
+Networking defaults to `--net none`. Use `--net user` for shared NAT through
+Apple's vmnet framework and `--net loopback` to reflect frames back to the
+guest in memory. Shared NAT requires host vmnet permission, such as running
+the ad-hoc signed executable with `sudo`. Loopback runs as a regular user.
+Set the guest's Ethernet address with `--mac <xx:xx:xx:xx:xx:xx>`. The default
+is `52:54:00:4B:53:01`.
 
 Kestrel exposes PSCI 1.1 through `HVC #0` and implements `PSCI_VERSION`,
 `PSCI_FEATURES`, `CPU_ON`, `SYSTEM_OFF`, and `SYSTEM_RESET`. Both shutdown and reset
