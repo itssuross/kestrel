@@ -68,18 +68,20 @@ public enum DeviceTreeBuilder {
             tree.endNode()
         }
 
-        tree.beginNode("intc@8000000")
+        tree.beginNode("intc@\(String(GICv2.distributorBaseAddress, radix: 16))")
         tree.property("compatible", "arm,cortex-a15-gic")
         tree.property("#interrupt-cells", [3])
         tree.property("interrupt-controller", [])
         tree.property("phandle", [1])
-        tree.property("reg", [0, 0x0800_0000, 0, 0x10000, 0, 0x0801_0000, 0, 0x10000])
+        tree.property("reg", cells(GICv2.distributorBaseAddress) + cells(GICv2.distributorSize)
+            + cells(GICv2.cpuInterfaceBaseAddress) + cells(GICv2.cpuInterfaceSize))
         tree.endNode()
 
+        let cpuMask = UInt32(((1 << min(max(cpuCount, 1), 8)) - 1) << 8)
         tree.beginNode("timer")
         tree.property("compatible", "arm,armv8-timer")
         tree.property("always-on", [])
-        tree.property("interrupts", [1, 13, 0xf08, 1, 14, 0xf08, 1, 11, 0xf08, 1, 10, 0xf08])
+        tree.property("interrupts", [1, 13, cpuMask | 8, 1, 14, cpuMask | 8, 1, 11, cpuMask | 8, 1, 10, cpuMask | 8])
         tree.endNode()
 
         let apbClock: UInt32 = 2
@@ -127,6 +129,7 @@ public enum DeviceTreeBuilder {
         tree.property("#address-cells", [1])
         tree.property("#size-cells", [0])
         tree.beginNode("poweroff")
+        tree.property("debounce-interval", [PL061GPIO.defaultDebounceMilliseconds])
         tree.property("label", "GPIO Key Poweroff")
         tree.property("linux,code", [116])
         tree.property("gpios", [gpioPhandle, UInt32(PL061GPIO.powerButtonPin), 0])
