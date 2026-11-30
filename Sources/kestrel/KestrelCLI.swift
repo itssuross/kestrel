@@ -5,13 +5,15 @@ import KestrelCore
 @main
 struct KestrelCLI {
     private static let bytesPerMiB = 1024 * 1024
-    private static let usage = "Usage: kestrel --kernel <path> [--ram-mb <mb>] [--cpus <count>] [--drive <path> [--drive-readonly]] [--no-stdin] [--verbose]\n"
+    private static let usage = "Usage: kestrel --kernel <path> [--initrd <path>] [--append <cmdline>] [--ram-mb <mb>] [--cpus <count>] [--drive <path> [--drive-readonly]] [--no-stdin] [--verbose]\n"
+        + "  --initrd <path> Load an initial ramdisk into guest RAM\n"
+        + "  --append <cmdline> Pass a command line to the kernel (quote it as one argument)\n"
         + "  --ram-mb <mb>  Guest RAM in MiB (default 64)\n"
         + "  --cpus <count> Number of vCPUs, 1 through 8 (default 1)\n"
         + "  --drive <path> Attach a raw disk image as a VirtIO block device\n"
         + "  --drive-readonly  Open the drive read-only (default read/write)\n"
         + "  --no-stdin     Disable serial input forwarding\n"
-        + "  --verbose      Show image format, entry point, DTB IPA, vCPU count, and drive mode\n"
+        + "  --verbose      Show image format, entry point, DTB IPA, vCPUs, drive mode, initrd, and bootargs\n"
         + "  --help         Show this help\n"
         + "Press Ctrl-A then x to exit when stdin is a terminal."
 
@@ -19,6 +21,8 @@ struct KestrelCLI {
         do {
             var arguments = CommandLine.arguments.dropFirst()
             var kernelPath: String?
+            var initrdPath: String?
+            var appendArgs: String?
             var ramSize = 64 * bytesPerMiB
             var cpuCount = 1
             var drivePath: String?
@@ -32,6 +36,10 @@ struct KestrelCLI {
                     return
                 case "--kernel":
                     kernelPath = try takeValue(for: flag, from: &arguments)
+                case "--initrd":
+                    initrdPath = try takeValue(for: flag, from: &arguments)
+                case "--append":
+                    appendArgs = try takeValue(for: flag, from: &arguments)
                 case "--ram-mb":
                     let value = try takeValue(for: flag, from: &arguments)
                     guard let mebibytes = Int(value), (1...Int.max / bytesPerMiB).contains(mebibytes) else {
@@ -63,11 +71,20 @@ struct KestrelCLI {
             let image = try Data(contentsOf: URL(fileURLWithPath: kernelPath))
             let vm = try VirtualMachine(ramSize: ramSize, cpuCount: cpuCount, blockStorage: storage)
             let loaded = try vm.loadKernel(image)
+            if let initrdPath {
+                let initrdData = try Data(contentsOf: URL(fileURLWithPath: initrdPath))
+                _ = try vm.loadInitrd(initrdData)
+            }
+            vm.bootargs = appendArgs
             if verbose {
                 let entryPoint = String(loaded.entryPoint, radix: 16)
                 let dtbIPA = String(vm.dtbIPA, radix: 16)
                 let drive = drivePath.map { " drive=\($0) (\(driveReadOnly ? "ro" : "rw"))" } ?? ""
-                let diagnostic = "kestrel: format=\(loaded.format.rawValue) entry=0x\(entryPoint) dtb=0x\(dtbIPA) cpus=\(cpuCount)\(drive)\n"
+                let initrd = vm.initrdRange.map {
+                    " initrd=0x\(String($0.lowerBound, radix: 16))..<0x\(String($0.upperBound, radix: 16))"
+                } ?? ""
+                let bootargs = appendArgs.map { " bootargs=\($0.debugDescription)" } ?? ""
+                let diagnostic = "kestrel: format=\(loaded.format.rawValue) entry=0x\(entryPoint) dtb=0x\(dtbIPA) cpus=\(cpuCount)\(drive)\(initrd)\(bootargs)\n"
                 try? FileHandle.standardError.write(contentsOf: Data(diagnostic.utf8))
             }
             let status = try run(vm, forwardStdin: !noStdin)
@@ -111,7 +128,7 @@ struct KestrelCLI {
         var description: String {
             switch self {
             case .missingDrive: "--drive-readonly requires --drive <path>"
-            case .missingKernel: "Pass --kernel <path> to load an ELF64 or raw ARM64 image"
+            case .missingKernel: "Pass --kernel <path> to load an ELF64, Linux Image, or raw ARM64 kernel"
             case let .missingValue(flag): "\(flag) requires a value"
             case let .invalidCPUCount(value): "Invalid vCPU count \(value), expected 1 through 8"
             case let .invalidRAM(value): "Invalid guest RAM size \(value) MiB"
