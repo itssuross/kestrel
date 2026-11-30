@@ -13,6 +13,8 @@ public final class VirtualMachine: PSCIHandler, @unchecked Sendable {
     public let virtioRNG: VirtIORNGDevice
     public let gic: GICv2
     public private(set) var initrdRange: Range<UInt64>?
+    public private(set) var debugController: DebugController?
+    public private(set) var gdbServer: GDBStubServer?
     public var bootargs: String?
     private let mmio = MMIODispatcher()
     private let condition = NSCondition()
@@ -85,11 +87,33 @@ public final class VirtualMachine: PSCIHandler, @unchecked Sendable {
     }
 
     deinit {
+        debugController?.notifyVMExited(statusCode: 0)
+        gdbServer?.stop()
+        debugController?.releaseMemory()
         if memory != nil {
             virtioBlock.detachMemory()
             virtioRNG.detachMemory()
             memory = nil
             _ = hv_vm_destroy()
+        }
+    }
+
+    public func enableGDBStub(port: UInt16, freezeOnStart: Bool = false) throws -> UInt16 {
+        try condition.withLock {
+            guard !running, gdbServer == nil else {
+                throw HypervisorError.framework(code: hv_return_t(HV_BUSY), context: "enableGDBStub")
+            }
+            let controller = DebugController(memory: memory, freezeOnStart: freezeOnStart)
+            controller.setVMCallbacks(
+                wake: { [vcpus] in vcpus.forEach { $0.kick() } },
+                shutdown: { [weak self] in
+                    Thread.detachNewThread { [weak self] in self?.requestShutdown() }
+                }
+            )
+            let server = try GDBStubServer(port: port, cpuCount: vcpus.count, controller: controller)
+            debugController = controller
+            gdbServer = server
+            return server.boundPort
         }
     }
 
@@ -131,11 +155,25 @@ public final class VirtualMachine: PSCIHandler, @unchecked Sendable {
 
     public func run(entryPC: UInt64? = nil) throws(HypervisorError) -> VMExitStatus {
         condition.lock()
-        defer { condition.unlock() }
-        guard !running else { throw .framework(code: hv_return_t(HV_BUSY), context: "run") }
+        guard !running else {
+            condition.unlock()
+            throw .framework(code: hv_return_t(HV_BUSY), context: "run")
+        }
+        running = true
         defer {
+            if let debugController, let gdbServer {
+                debugController.notifyVMExited(statusCode: 0)
+                condition.unlock()
+                gdbServer.stop()
+                debugController.releaseMemory()
+                condition.lock()
+                self.debugController = nil
+                self.gdbServer = nil
+            }
+            running = false
             stopRequested = false
             result = nil
+            condition.unlock()
         }
         if let result { return try result.get() }
         let kaslrSeed = UInt64.random(in: 0...UInt64.max)
@@ -144,7 +182,6 @@ public final class VirtualMachine: PSCIHandler, @unchecked Sendable {
             hasVirtIOBlock: hasVirtIOBlock, bootargs: bootargs, initrdRange: initrdRange, kaslrSeed: kaslrSeed
         )
         try memory.write(data: dtb, atIPA: dtbIPA)
-        running = true
         finished = 0
         startLocked(cpu: 0, entry: entryPC ?? loadedEntryPC, x0: dtbIPA)
         while finished < threads.count { condition.wait() }
@@ -152,7 +189,6 @@ public final class VirtualMachine: PSCIHandler, @unchecked Sendable {
             while !thread.isFinished { Thread.sleep(forTimeInterval: 0.0001) }
         }
         threads.removeAll()
-        running = false
         return try result!.get()
     }
 
@@ -185,6 +221,7 @@ public final class VirtualMachine: PSCIHandler, @unchecked Sendable {
         do {
             _ = try vcpus[cpu].executeOnCurrentThread(
                 entryPC: entry, stackPointer: stack, x0: x0, mmio: mmio, gic: gic, psciHandler: self,
+                debugController: debugController,
                 shouldStop: { self.condition.withLock { self.stopRequested } }
             )
         } catch {
@@ -204,6 +241,8 @@ public final class VirtualMachine: PSCIHandler, @unchecked Sendable {
             guard (running || allowBeforeRun), result == nil else { return }
             result = terminal
             stopRequested = true
+            debugController?.detachAndResume()
+            debugController?.notifyVMExited(statusCode: 0)
             for cpu in vcpus { cpu.kick() }
         }
     }
