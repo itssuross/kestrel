@@ -12,7 +12,7 @@ public enum DeviceTreeBuilder {
         uartBase: UInt64 = PL011UART.defaultBaseAddress,
         uartSize: UInt64 = PL011UART.defaultSize,
         cpuCount: Int = 1,
-        hasVirtIOBlock: Bool = false,
+        virtioBlockSlots: [(baseAddress: UInt64, spi: UInt32)] = [],
         bootargs: String? = nil,
         initrdRange: Range<UInt64>? = nil,
         kaslrSeed: UInt64 = 0
@@ -96,15 +96,12 @@ public enum DeviceTreeBuilder {
         tree.property("clock-names", "apb_pclk")
         tree.endNode()
 
-        if hasVirtIOBlock {
-            addVirtIONode(
-                to: &tree, base: VirtIOBlockDevice.defaultBaseAddress,
-                size: VirtIOBlockDevice.defaultSize, intID: VirtIOBlockDevice.defaultIRQIntID
-            )
+        for (baseAddress, spi) in virtioBlockSlots {
+            addVirtIONode(to: &tree, base: baseAddress, size: VirtIOBlockDevice.defaultSize, spi: spi)
         }
         addVirtIONode(
             to: &tree, base: VirtIORNGDevice.defaultBaseAddress,
-            size: VirtIORNGDevice.defaultSize, intID: VirtIORNGDevice.defaultIRQIntID
+            size: VirtIORNGDevice.defaultSize, spi: VirtIORNGDevice.defaultIRQIntID - 32
         )
 
         tree.beginNode("psci")
@@ -141,11 +138,30 @@ public enum DeviceTreeBuilder {
         return blob
     }
 
-    private static func addVirtIONode(to tree: inout Structure, base: UInt64, size: UInt64, intID: UInt32) {
+    public static func buildVirtDTB(
+        ramBase: UInt64,
+        ramSize: UInt64,
+        uartBase: UInt64 = PL011UART.defaultBaseAddress,
+        uartSize: UInt64 = PL011UART.defaultSize,
+        cpuCount: Int = 1,
+        hasVirtIOBlock: Bool,
+        bootargs: String? = nil,
+        initrdRange: Range<UInt64>? = nil,
+        kaslrSeed: UInt64 = 0
+    ) -> Data {
+        let slots = hasVirtIOBlock ? [(VirtIOBlockDevice.defaultBaseAddress, VirtIOBlockDevice.defaultIRQIntID - 32)] : []
+        return buildVirtDTB(
+            ramBase: ramBase, ramSize: ramSize, uartBase: uartBase, uartSize: uartSize,
+            cpuCount: cpuCount, virtioBlockSlots: slots, bootargs: bootargs,
+            initrdRange: initrdRange, kaslrSeed: kaslrSeed
+        )
+    }
+
+    private static func addVirtIONode(to tree: inout Structure, base: UInt64, size: UInt64, spi: UInt32) {
         tree.beginNode("virtio_mmio@\(String(base, radix: 16))")
         tree.property("compatible", "virtio,mmio")
         tree.property("reg", cells(base) + cells(size))
-        tree.property("interrupts", [0, intID - 32, 1])
+        tree.property("interrupts", [0, spi, 1])
         tree.property("dma-coherent", [])
         tree.endNode()
     }
