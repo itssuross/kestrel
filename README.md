@@ -1,14 +1,15 @@
-# Kestrel v0.9.0
+# Kestrel v0.10.0
 
 Kestrel (`itssuross/kestrel`) boots Linux ARM64 `Image` files, AArch64 ELF64
-kernels, and raw ARM64 images on Apple Silicon. It supports an optional
+kernels, raw ARM64 images, and ARM64 firmware on Apple Silicon. It supports an optional
 initrd and kernel command line. Its Swift 6 runtime uses Apple's Hypervisor.framework for
 guest RAM and multi-core execution. The boot vCPU starts in EL1h and can
 bring up secondary cores through PSCI. Guests have a GICv2 interrupt
 controller, an ARMv8 virtual timer per core, an interactive PL011 serial
 console, an ARM PL031 real-time clock, and VirtIO-MMIO v2 entropy and block
-devices with up to eight attached drives. v0.9.0 adds VirtIO-MMIO v2
-Ethernet with Apple vmnet shared NAT and an in-memory loopback backend.
+devices with up to eight attached drives. VirtIO-MMIO v2 Ethernet supports
+Apple vmnet shared NAT and an in-memory loopback backend. v0.10.0 adds
+dual-bank PFlash firmware boot and a PL061 GPIO power button.
 Kestrel has zero external dependencies.
 
 ## Requirements
@@ -20,10 +21,13 @@ Kestrel has zero external dependencies.
 
 | Guest physical address | Purpose |
 | --- | --- |
+| `0x0000_0000` | PFlash bank 0, 64 MiB read-only execute-in-place firmware |
+| `0x0400_0000` | PFlash bank 1, 64 MiB read/write NVRAM |
 | `0x0800_0000` | GICv2 distributor MMIO, size `0x10000` |
 | `0x0801_0000` | GICv2 CPU interface MMIO, size `0x10000` |
 | `0x0900_0000` | PL011 UART0 RX/TX MMIO, size `0x1000` |
 | `0x0901_0000` | PL031 real-time clock MMIO, size `0x1000` |
+| `0x0903_0000` | PL061 GPIO MMIO, size `0x1000`, power button on pin 3 |
 | `0x0a00_0000` | VirtIO-MMIO v2 block slot 0, size `0x1000` |
 | `0x0a00_1000` | VirtIO-MMIO v2 entropy transport, size `0x1000` |
 | `0x0a00_2000`–`0x0a00_8000` | VirtIO-MMIO v2 block slots 1–7, stride and size `0x1000` |
@@ -35,9 +39,11 @@ Kestrel has zero external dependencies.
 | `dtbIPA - cpus * 0x10000` | Start of reserved stacks, 64 KiB per vCPU |
 | `ramBase + ramSize - 0x10000` | FDT blob address (`dtbIPA`) |
 
-UART0 and RAM use QEMU `virt` base addresses. Kestrel reserves the top 64 KiB
+The memory map uses QEMU `virt` base addresses. Kestrel reserves the top 64 KiB
 of page-aligned guest RAM for the FDT v17 blob, which describes the CPUs, RAM,
-GICv2, virtual timer, UART, PL031 RTC, VirtIO-RNG, and PSCI interface. The FDT
+GICv2, virtual timer, UART, PL031 RTC, PL061 GPIO, VirtIO-RNG, and PSCI interface.
+The power button is described by `/gpio-keys/poweroff`. When firmware is
+loaded, `/flash@0` describes both flash banks. The FDT
 includes one `virtio,mmio` node per attached drive, starting with
 `/virtio_mmio@a000000`. When networking is enabled, the FDT also exposes
 `/virtio_mmio@a009000`. The `/chosen` node carries a random
@@ -52,6 +58,7 @@ Advanced SIMD at EL0 and EL1.
 | ARMv8 virtual timer (PPI 11) | 27 | Owning vCPU |
 | PL011 UART receive (SPI 1) | 33 | CPU 0 by default |
 | PL031 RTC alarm (SPI 2) | 34 | Reserved |
+| PL061 GPIO power button (SPI 7) | 39 | CPU 0 by default |
 | VirtIO-Blk slot 0 used-ring interrupt (SPI 16) | 48 | CPU 0 by default |
 | VirtIO-RNG used-ring interrupt (SPI 17) | 49 | CPU 0 by default |
 | VirtIO-Blk slots 1–7 used-ring interrupts (SPIs 18–24) | 50–56 | CPU 0 by default |
@@ -91,6 +98,9 @@ RAM inspection, two hardware single-steps, and the VM's exit reply.
 The VirtIO-Net test checks the MAC and link status, sends an Ethernet frame
 through an indirect TX chain, and verifies the loopback reply on RX and
 delivery of INTID 57.
+The firmware test executes from bank 0, checks that guest stores leave
+the code intact, reads and writes bank 1, and handles PL061 INTID 39 by
+acknowledging the interrupt and issuing PSCI `SYSTEM_OFF`.
 
 ## Run a guest
 
@@ -103,6 +113,8 @@ delivery of INTID 57.
 .build/debug/kestrel --kernel ./kernel.elf --drive ./disk.img --drive-readonly
 .build/debug/kestrel --kernel ./kernel.elf --net loopback --mac 52:54:00:12:34:56 --verbose
 .build/debug/kestrel --kernel ./kernel.elf --no-stdin
+.build/debug/kestrel --bios ./QEMU_EFI.fd --nvram ./QEMU_VARS.fd --ram-mb 256 --verbose
+.build/debug/kestrel --bios ./u-boot.bin --ram-mb 256
 .build/debug/kestrel --help
 ```
 
@@ -113,20 +125,31 @@ it uses the 64-byte header to select the load address and zero-fills from
 the end of the file up to the declared in-memory size. Raw images start at
 `0x4008_0000`.
 
+Use `--bios <path>` to place an ARM64 firmware image, such as an EDK2 UEFI
+or U-Boot build for the QEMU `virt` memory map, in flash bank 0. The image
+must be between 1 byte and 64 MiB. The boot CPU starts at `0x0000_0000`.
+You can also pass `--kernel` to load a payload into RAM while booting the
+firmware. Use `--nvram <path>` with `--bios` to back bank 1 with a file.
+Kestrel creates a missing file, zero-pads a short file to 64 MiB, and
+atomically saves the bank at VM exit. Omit `--nvram` for a volatile bank.
+
 Use `--initrd` to load an initial ramdisk. The FDT records its inclusive start
 and exclusive end. Pass `--append` as one quoted argument to set
 `/chosen/bootargs`.
 
 Guest RAM defaults to 64 MiB. Use `--cpus` to configure 1–8 vCPUs (default 1).
-With `--verbose`, Kestrel writes the detected format (`elf64`, `linuxImage`, or
-`rawBinary`), entry point, DTB IPA, vCPU count, and any configured initrd
-range, bootargs, indexed drive paths and modes, network mode, and guest MAC
-to stderr before boot.
+With `--verbose`, Kestrel writes the detected kernel format (or `firmware`
+for a standalone firmware image), entry point, DTB IPA, vCPU count, and any
+configured BIOS and NVRAM paths, initrd range, bootargs, indexed drive paths
+and modes, network mode, and guest MAC to stderr before boot.
 
 UART output goes to stdout. Kestrel forwards stdin to the guest UART by
 default. When stdin is a terminal, Kestrel puts it in raw mode. Press
-`Ctrl-A` then `x` to shut down, or press `Ctrl-A` twice to send one literal
-`Ctrl-A` to the guest. Use `--no-stdin` to disable input forwarding.
+`Ctrl-A p` to signal the PL061 power button and let the guest handle graceful
+shutdown. The GPIO pulse latches an IRQ, and guests that sample the pin
+after the pulse can miss the pressed state. Press `Ctrl-A x` to stop the VM
+immediately, or press `Ctrl-A` twice to send one literal `Ctrl-A` to the
+guest. Use `--no-stdin` to disable input forwarding.
 
 Repeat `--drive <path[:ro|:rw]>` to attach up to eight existing raw disk
 images in command-line order. An unsuffixed path opens read/write by default.
