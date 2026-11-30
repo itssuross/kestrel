@@ -7,13 +7,17 @@ public final class VirtualMachine: PSCIHandler, @unchecked Sendable {
     private var memory: GuestMemory!
     private let vcpus: [VirtualCPU]
     private let hasVirtIOBlock: Bool
+    public let uart: PL011UART
+    public let rtc = PL031RTC()
     public let virtioBlock: VirtIOBlockDevice
+    public let virtioRNG: VirtIORNGDevice
     public let gic: GICv2
     private let mmio = MMIODispatcher()
     private let condition = NSCondition()
     private var threads: [Int: Thread] = [:]
     private var finished = 0
     private var running = false
+    private var stopRequested = false
     private var result: Result<VMExitStatus, HypervisorError>?
     private var loadedEntryPC = GuestMemory.defaultKernelLoadIPA
 
@@ -40,11 +44,13 @@ public final class VirtualMachine: PSCIHandler, @unchecked Sendable {
         }
         gic = GICv2(cpuCount: cpuCount)
         vcpus = (0..<cpuCount).map(VirtualCPU.init(cpuIndex:))
+        uart = PL011UART(sink: uartSink)
         try hvCheck(hv_vm_create(nil), context: "hv_vm_create")
         do {
             let ram = try GuestMemory(size: ramSize)
             memory = ram
             virtioBlock = VirtIOBlockDevice(memory: ram, storage: blockStorage)
+            virtioRNG = VirtIORNGDevice(memory: ram)
             hasVirtIOBlock = blockStorage != nil
         } catch {
             _ = hv_vm_destroy()
@@ -53,8 +59,16 @@ public final class VirtualMachine: PSCIHandler, @unchecked Sendable {
         virtioBlock.onInterrupt = { [gic] in
             gic.setPending(intID: VirtIOBlockDevice.defaultIRQIntID, onCPU: 0)
         }
+        uart.onInterrupt = { [gic] in
+            gic.setPending(intID: PL011UART.defaultIRQIntID, onCPU: 0)
+        }
+        virtioRNG.onInterrupt = { [gic] in
+            gic.setPending(intID: VirtIORNGDevice.defaultIRQIntID, onCPU: 0)
+        }
         mmio.register(virtioBlock)
-        mmio.register(SerialPort(uart: PL011UART(sink: uartSink)))
+        mmio.register(virtioRNG)
+        mmio.register(uart)
+        mmio.register(rtc)
         mmio.register(gic.distributorDevice)
         mmio.register(gic.cpuInterfaceDevice)
         gic.onPendingChanged = { [vcpus] cpu in vcpus[cpu].kick() }
@@ -66,6 +80,7 @@ public final class VirtualMachine: PSCIHandler, @unchecked Sendable {
     deinit {
         if memory != nil {
             virtioBlock.detachMemory()
+            virtioRNG.detachMemory()
             memory = nil
             _ = hv_vm_destroy()
         }
@@ -90,6 +105,11 @@ public final class VirtualMachine: PSCIHandler, @unchecked Sendable {
         condition.lock()
         defer { condition.unlock() }
         guard !running else { throw .framework(code: hv_return_t(HV_BUSY), context: "run") }
+        defer {
+            stopRequested = false
+            result = nil
+        }
+        if let result { return try result.get() }
         let dtb = DeviceTreeBuilder.buildVirtDTB(
             ramBase: memory.baseIPA, ramSize: UInt64(memory.size), cpuCount: vcpus.count,
             hasVirtIOBlock: hasVirtIOBlock
@@ -97,7 +117,6 @@ public final class VirtualMachine: PSCIHandler, @unchecked Sendable {
         try memory.write(data: dtb, atIPA: dtbIPA)
         running = true
         finished = 0
-        result = nil
         startLocked(cpu: 0, entry: entryPC ?? loadedEntryPC, x0: dtbIPA)
         while finished < threads.count { condition.wait() }
         for thread in threads.values {
@@ -137,7 +156,7 @@ public final class VirtualMachine: PSCIHandler, @unchecked Sendable {
         do {
             _ = try vcpus[cpu].executeOnCurrentThread(
                 entryPC: entry, stackPointer: stack, x0: x0, mmio: mmio, gic: gic, psciHandler: self,
-                shouldStop: { self.condition.withLock { self.result != nil } }
+                shouldStop: { self.condition.withLock { self.stopRequested } }
             )
         } catch {
             stop(.failure(error))
@@ -147,10 +166,15 @@ public final class VirtualMachine: PSCIHandler, @unchecked Sendable {
     public func psciSystemOff() { stop(.success(.systemOff)) }
     public func psciSystemReset() { stop(.success(.systemReset)) }
 
-    private func stop(_ terminal: Result<VMExitStatus, HypervisorError>) {
+    public func requestShutdown() {
+        stop(.success(.systemOff), allowBeforeRun: true)
+    }
+
+    private func stop(_ terminal: Result<VMExitStatus, HypervisorError>, allowBeforeRun: Bool = false) {
         condition.withLock {
-            guard running, result == nil else { return }
+            guard (running || allowBeforeRun), result == nil else { return }
             result = terminal
+            stopRequested = true
             for cpu in vcpus { cpu.kick() }
         }
     }
@@ -160,20 +184,5 @@ public final class VirtualMachine: PSCIHandler, @unchecked Sendable {
         defer { condition.unlock() }
         guard !running else { throw .framework(code: hv_return_t(HV_BUSY), context: "readGuestBytes") }
         return try memory.readBytes(atIPA: ipa, count: count)
-    }
-
-    private struct SerialPort: MMIODevice {
-        let uart: PL011UART
-        let lock = NSLock()
-        var baseAddress: UInt64 { uart.baseAddress }
-        var size: UInt64 { uart.size }
-
-        func read(offset: UInt64, accessSize: Int) -> UInt64 {
-            lock.withLock { uart.read(offset: offset, accessSize: accessSize) }
-        }
-
-        func write(offset: UInt64, accessSize: Int, value: UInt64) {
-            lock.withLock { uart.write(offset: offset, accessSize: accessSize, value: value) }
-        }
     }
 }
