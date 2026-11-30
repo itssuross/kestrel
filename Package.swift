@@ -14,17 +14,17 @@ let package = Package(
         .target(
             name: "KestrelCore",
             dependencies: [],
-            linkerSettings: [.linkedFramework("Hypervisor")]
+            linkerSettings: [.linkedFramework("Hypervisor"), .linkedFramework("vmnet")]
         ),
         .executableTarget(
             name: "kestrel",
             dependencies: ["KestrelCore"],
-            linkerSettings: [.linkedFramework("Hypervisor")]
+            linkerSettings: [.linkedFramework("Hypervisor"), .linkedFramework("vmnet")]
         ),
         .testTarget(
             name: "KestrelTests",
             dependencies: ["KestrelCore"],
-            linkerSettings: [.linkedFramework("Hypervisor")]
+            linkerSettings: [.linkedFramework("Hypervisor"), .linkedFramework("vmnet")]
         ),
     ]
 )
