@@ -37,7 +37,7 @@ public final class VirtualCPU: @unchecked Sendable {
 
     public func executeOnCurrentThread(
         entryPC: UInt64, stackPointer: UInt64, x0: UInt64, mmio: MMIODispatcher,
-        gic: GICv2, psciHandler: any PSCIHandler, shouldStop: () -> Bool
+        gic: GICv2, psciHandler: any PSCIHandler, debugController: DebugController? = nil, shouldStop: () -> Bool
     ) throws(HypervisorError) -> VMExitStatus {
         var handle: hv_vcpu_t = 0
         var exitPtr: UnsafeMutablePointer<hv_vcpu_exit_t>?
@@ -53,8 +53,21 @@ public final class VirtualCPU: @unchecked Sendable {
         }
         let state = Execution(vcpu: handle)
         try state.configureBootState(entryPC: entryPC, stackPointer: stackPointer, x0: x0, cpuIndex: cpuIndex)
+        try hvCheck(hv_vcpu_set_trap_debug_exceptions(handle, true), context: "hv_vcpu_set_trap_debug_exceptions")
+        debugController?.registerVCPU(
+            cpuIndex: cpuIndex,
+            read: { try? state.readDebugRegisters($0) },
+            write: { (try? state.writeDebugRegisters(start: $0, values: $1)) != nil }
+        )
+        defer { debugController?.unregisterVCPU(cpuIndex: cpuIndex) }
         GICv2.currentCPUIndex = cpuIndex
         while !shouldStop() {
+            var shouldSingleStep = false
+            if let debugController {
+                shouldSingleStep = debugController.waitIfPaused(cpuIndex: cpuIndex, pc: try state.programCounter())
+                guard !shouldStop() else { break }
+                try state.setSingleStep(shouldSingleStep)
+            }
             let unmask = lock.withLock {
                 defer { needsVTimerUnmask = false }
                 return needsVTimerUnmask
@@ -72,19 +85,47 @@ public final class VirtualCPU: @unchecked Sendable {
             case HV_EXIT_REASON_VTIMER_ACTIVATED: gic.setPending(intID: 27, onCPU: cpuIndex)
             case HV_EXIT_REASON_EXCEPTION:
                 let ec = (exit.exception.syndrome >> 26) & 0x3f
-                switch ec {
-                case 0x24:
-                    let abort = try DataAbortSyndrome(esr: exit.exception.syndrome)
-                    try state.handleMMIO(abort, ipa: exit.exception.physical_address, mmio: mmio)
-                    try state.advancePC()
-                case 0x01:
-                    try state.advancePC()
-                    if !gic.hasPendingIRQ(onCPU: cpuIndex) { usleep(100) }
-                case 0x16:
-                    if let status = try state.handleHVC(syndrome: exit.exception.syndrome, handler: psciHandler) {
-                        return status
+                do throws(HypervisorError) {
+                    switch ec {
+                    case 0x24:
+                        let abort = try DataAbortSyndrome(esr: exit.exception.syndrome)
+                        try state.handleMMIO(abort, ipa: exit.exception.physical_address, mmio: mmio)
+                        try state.advancePC()
+                    case 0x01:
+                        try state.advancePC()
+                        if !gic.hasPendingIRQ(onCPU: cpuIndex) { usleep(100) }
+                    case 0x16:
+                        if let status = try state.handleHVC(syndrome: exit.exception.syndrome, handler: psciHandler) {
+                            return status
+                        }
+                    case 0x3C:
+                        guard let debugController else { throw .unsupportedExceptionClass(ec) }
+                        try state.setSingleStep(false)
+                        debugController.onVCPUTrap(
+                            cpuIndex: cpuIndex, pc: try state.programCounter(), isStep: false, isBreakpoint: true
+                        )
+                        continue
+                    case 0x32:
+                        try state.setSingleStep(false)
+                        guard let debugController else { throw .unsupportedExceptionClass(ec) }
+                        debugController.onVCPUTrap(
+                            cpuIndex: cpuIndex, pc: try state.programCounter(), isStep: true, isBreakpoint: false
+                        )
+                        continue
+                    default: throw .unsupportedExceptionClass(ec)
                     }
-                default: throw .unsupportedExceptionClass(ec)
+                    if shouldSingleStep, let debugController {
+                        try state.setSingleStep(false)
+                        debugController.onVCPUTrap(
+                            cpuIndex: cpuIndex, pc: try state.programCounter(), isStep: true, isBreakpoint: false
+                        )
+                    }
+                } catch {
+                    let dump = (try? state.crashReport(
+                        cpuIndex: cpuIndex, esrEL2: exit.exception.syndrome, farIPA: exit.exception.physical_address
+                    ))?.description ?? "vCPU \(cpuIndex) guest exception (EC=0x\(String(ec, radix: 16))): \(error)"
+                    try? FileHandle.standardError.write(contentsOf: Data((dump + "\n").utf8))
+                    throw error
                 }
             default: throw .unsupportedExitReason(exit.reason.rawValue)
             }
@@ -144,6 +185,51 @@ private struct Execution {
 
     func advancePC() throws(HypervisorError) {
         try setRegister(HV_REG_PC, value: getRegister(HV_REG_PC) &+ 4)
+    }
+
+    func programCounter() throws(HypervisorError) -> UInt64 {
+        try getRegister(HV_REG_PC)
+    }
+
+    func setSingleStep(_ enabled: Bool) throws(HypervisorError) {
+        let mdscr = try getSystemRegister(HV_SYS_REG_MDSCR_EL1)
+        let cpsr = try getRegister(HV_REG_CPSR)
+        // MDSCR_EL1.SS is bit 0 and PSTATE.SS is bit 21.
+        let nextMDSCR = enabled ? mdscr | 1 : mdscr & ~1
+        let nextCPSR = enabled ? cpsr | 0x0020_0000 : cpsr & ~0x0020_0000
+        if nextMDSCR != mdscr { try setSystemRegister(HV_SYS_REG_MDSCR_EL1, value: nextMDSCR) }
+        if nextCPSR != cpsr { try setRegister(HV_REG_CPSR, value: nextCPSR) }
+    }
+
+    func readDebugRegisters(_ range: Range<Int>) throws(HypervisorError) -> [UInt64] {
+        try range.map { index throws(HypervisorError) in
+            switch index {
+            case 31: try getSystemRegister(HV_SYS_REG_SP_EL1)
+            case 32: try programCounter()
+            case 33: try getRegister(HV_REG_CPSR)
+            default: try getX(index)
+            }
+        }
+    }
+
+    func writeDebugRegisters(start: Int, values: [UInt64]) throws(HypervisorError) {
+        for (offset, value) in values.enumerated() {
+            switch start + offset {
+            case 31: try setSystemRegister(HV_SYS_REG_SP_EL1, value: value)
+            case 32: try setRegister(HV_REG_PC, value: value)
+            case 33: try setRegister(HV_REG_CPSR, value: value)
+            default: try setX(start + offset, value: value)
+            }
+        }
+    }
+
+    func crashReport(cpuIndex: Int, esrEL2: UInt64, farIPA: UInt64) throws(HypervisorError) -> GuestCrashReport {
+        try GuestCrashReport(
+            cpuIndex: cpuIndex, esrEL2: esrEL2, farIPA: farIPA, pc: programCounter(),
+            cpsr: getRegister(HV_REG_CPSR), spEL1: getSystemRegister(HV_SYS_REG_SP_EL1),
+            elrEL1: getSystemRegister(HV_SYS_REG_ELR_EL1), esrEL1: getSystemRegister(HV_SYS_REG_ESR_EL1),
+            x: readDebugRegisters(0..<31)
+        )
     }
 
     func handleHVC(syndrome: UInt64, handler: any PSCIHandler) throws(HypervisorError) -> VMExitStatus? {
@@ -208,5 +294,15 @@ private struct Execution {
 
     private func setRegister(_ register: hv_reg_t, value: UInt64) throws(HypervisorError) {
         try hvCheck(hv_vcpu_set_reg(vcpu, register, value), context: "hv_vcpu_set_reg")
+    }
+
+    private func getSystemRegister(_ register: hv_sys_reg_t) throws(HypervisorError) -> UInt64 {
+        var value: UInt64 = 0
+        try hvCheck(hv_vcpu_get_sys_reg(vcpu, register, &value), context: "hv_vcpu_get_sys_reg")
+        return value
+    }
+
+    private func setSystemRegister(_ register: hv_sys_reg_t, value: UInt64) throws(HypervisorError) {
+        try hvCheck(hv_vcpu_set_sys_reg(vcpu, register, value), context: "hv_vcpu_set_sys_reg")
     }
 }
