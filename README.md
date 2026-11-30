@@ -1,4 +1,4 @@
-# Kestrel v0.13.0
+# Kestrel v1.0.0
 
 Kestrel is a native macOS hypervisor for Apple Silicon. It runs AArch64
 Linux kernels and firmware using Apple's Hypervisor.framework. The runtime
@@ -20,14 +20,14 @@ from source requires Swift 6.2 or later and the macOS SDK.
 
 ### GitHub release archive
 
-Download `kestrel-v0.13.0-arm64-macos.tar.gz` from the
-[v0.13.0 release](https://github.com/itssuross/kestrel/releases/tag/v0.13.0).
+Download `kestrel-v1.0.0-arm64-macos.tar.gz` from the
+[v1.0.0 release](https://github.com/itssuross/kestrel/releases/tag/v1.0.0).
 The archive contains the ad-hoc signed executable, signing entitlements,
 license, and README.
 
 ```sh
-tar -xzf kestrel-v0.13.0-arm64-macos.tar.gz
-cd kestrel-v0.13.0-arm64-macos
+tar -xzf kestrel-v1.0.0-arm64-macos.tar.gz
+cd kestrel-v1.0.0-arm64-macos
 codesign --verify --strict kestrel
 ```
 
@@ -41,8 +41,10 @@ xattr -d com.apple.quarantine kestrel
 
 ### Homebrew tap
 
-When the `itssuross/tap` tap publishes a `kestrel` formula, install it with
-Homebrew. Until then, use the release archive or build from source.
+Install Kestrel from the official Homebrew tap.
+
+With Homebrew 7 or later, run `brew trust --formula itssuross/tap/kestrel`
+before installing.
 
 ```sh
 brew tap itssuross/tap && brew install kestrel
@@ -126,7 +128,7 @@ and `-V` work without a boot image.
 ## Documentation
 
 The full manual is also available in the
-[v0.13.0 source tree](https://github.com/itssuross/kestrel/tree/v0.13.0/docs).
+[v1.0.0 source tree](https://github.com/itssuross/kestrel/tree/v1.0.0/docs).
 
 | Guide | Topics |
 | --- | --- |
