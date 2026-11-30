@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import os
 import Hypervisor
 import vmnet
 
@@ -40,12 +41,14 @@ public protocol NetworkBackend: AnyObject, Sendable {
 
 public final class LoopbackNetworkBackend: NetworkBackend, @unchecked Sendable {
     public let macAddress: MACAddress
-    private let lock = NSLock()
+    public let maxCapturedFrames: Int
+    private let lock = OSAllocatedUnfairLock()
     private var frames: [[UInt8]] = []
     private var receiver: (@Sendable ([UInt8]) -> Void)?
     private var responder: (@Sendable ([UInt8]) -> [UInt8]?)?
 
-    public init(macAddress: MACAddress = .defaultGuest) {
+    public init(macAddress: MACAddress = .defaultGuest, maxCapturedFrames: Int = 256) {
+        self.maxCapturedFrames = max(0, maxCapturedFrames)
         self.macAddress = macAddress
     }
 
@@ -62,7 +65,10 @@ public final class LoopbackNetworkBackend: NetworkBackend, @unchecked Sendable {
 
     public func sendFrame(_ frame: [UInt8]) {
         let callback = lock.withLock {
-            frames.append(frame)
+            if maxCapturedFrames > 0 {
+                if frames.count == maxCapturedFrames { frames.removeFirst() }
+                frames.append(frame)
+            }
             return responder
         }
         let reply = if let callback { callback(frame) } else { Optional(frame) }
@@ -75,7 +81,10 @@ public final class LoopbackNetworkBackend: NetworkBackend, @unchecked Sendable {
     }
 
     public func stop() {
-        lock.withLock { receiver = nil }
+        lock.withLock {
+            receiver = nil
+            frames.removeAll()
+        }
     }
 }
 
